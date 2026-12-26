@@ -2,7 +2,9 @@
 """Farmer's Diary - 납품 합계 오버레이.
 
 게임 화면 위에 항상 떠 있는 작은 창으로, 수락한 주문에 필요한 물건의 합계를 실시간으로 보여 줍니다.
-게임 메모리를 "읽기만" 하며(live_reader.py), 게임/세이브 파일은 절대 건드리지 않습니다.
+stock_reader.py 가 같은 폴더에 있으면 "보유 / 필요" 로, 농장에 실제로 있는 수량도 함께 보여 줍니다
+(없거나 읽지 못하면 필요 수량만 표시). 보유 = 내 주변(150m 안) 농장 공용 재고, 상점 진열품은 제외.
+게임 메모리를 "읽기만" 하며(live_reader.py, stock_reader.py), 게임/세이브 파일은 절대 건드리지 않습니다.
 물건/의뢰인/납품처 이름은 게임이 화면에 쓰는 글자를 그대로 읽어 온 것입니다(직접 번역한 표 없음).
 이름을 읽지 못한 경우에만 영어 내부 이름이 그대로 보입니다.
 
@@ -18,6 +20,7 @@
 
     python overlay.py             실행
     python overlay.py --selftest  창을 화면에 띄우지 않고 한 번 갱신한 뒤, 표시 내용을 글자로 출력하고 종료
+                                  (화면에 표시되지 않는 별도 데스크톱에서 실행: 게임의 포커스를 건드리지 않음)
 """
 import ctypes
 import json
@@ -82,8 +85,20 @@ except Exception:
         sys.exit(1)
     raise
 
+try:  # 보유 수량 읽기는 선택 사항: 파일이 없거나 불러오지 못해도 "필요 수량만" 으로 그대로 동작한다
+    import stock_reader  # noqa: E402
+except ImportError:
+    stock_reader = None
+except Exception:
+    stock_reader = None
+    log_error("stock_reader.py 를 불러오지 못했습니다 (필요 수량만 표시)")
+
 POS_FILE = os.path.join(HERE, "overlay_pos.json")
 POLL_SECONDS = 1.5
+STOCK_SECONDS = 2.0   # 보유 수량은 이보다 자주 읽지 않는다 (같은 백그라운드 스레드에서)
+STOCK_MAX_AGE = 10.0  # 이보다 오래된 보유 수량은 표시하지 않는다
+STOCK_RETRY_MAX = 8.0  # 보유 읽기가 계속 실패할 때 다시 시도하는 간격의 상한
+NEED_SETTLE = 1.5     # 필요 수량이 바뀐 물건은, 이만큼 뒤에 읽은 보유 수량으로 확인될 때까지 "충분" 표시를 하지 않는다
 GRACE_SECONDS = 12.0  # 실시간 읽기가 잠깐 실패해도 이 시간 동안은 마지막으로 읽은 목록을 그대로 둔다
 WIDTH = 300
 MARGIN = 8           # 화면(작업 영역) 가장자리와의 최소 간격
@@ -103,6 +118,7 @@ def fetch(progress=None):
     try:
         orders = live_reader.read_orders(progress)
         _last_live["t"], _last_live["orders"] = time.time(), orders
+        note_needs(orders)
         return {"source": "live", "orders": orders, "note": ""}
     except ProcessLookupError:
         state, reason = "waiting", "게임 실행 대기 중"
@@ -115,6 +131,137 @@ def fetch(progress=None):
         return {"source": "stale", "state": state, "orders": _last_live["orders"], "note": ""}
     _last_live["orders"] = None
     return {"source": "none", "state": state, "orders": [], "note": reason}
+
+
+# t: 마지막으로 "완전히" 읽은 시각(표시 중인 숫자의 나이), res: 마지막 결과, err: 마지막 시도가 실패했으면 그 이유
+_stock = {"tried": 0.0, "t": 0.0, "res": None, "err": None, "fails": 0}
+_need = {"prev": None, "changed": {}}  # changed: 물건 -> 필요 수량이 마지막으로 바뀐 시각 (보유 수량으로 확인되면 지운다)
+
+
+def note_needs(orders):
+    """필요 수량이 바뀐 물건을 기억한다. 납품 직후에는 필요 수량은 바로 줄지만 보유 수량은 1~4초 늦게
+    따라오므로(흔들림 방지), 그 사이에 "예전 보유 >= 새 필요" 로 잘못 초록색이 되지 않게 하기 위함."""
+    cur = {}
+    for o in orders:
+        for it in o["items"]:
+            key = it.get("path") or it["en"]
+            cur[key] = cur.get(key, 0) + it["qty"]
+    prev, changed, now = _need["prev"], _need["changed"], time.time()
+    if prev is not None:
+        for key in set(cur) | set(prev):
+            if cur.get(key) != prev.get(key):
+                changed[key] = now
+        for key in [k for k in changed if k not in cur]:
+            del changed[key]
+    _need["prev"] = cur
+
+
+def fetch_stock():
+    """보유 수량 한 번 읽기 (최대 STOCK_SECONDS 에 한 번). 반드시 백그라운드 스레드에서만 부른다:
+    첫 호출과 5분마다 한 번은 1초쯤 걸린다. 주문 읽기와 같은 LiveReader(프로세스 핸들 하나)를 쓴다.
+    실패해도 예외를 내지 않는다(직전 값은 STOCK_MAX_AGE 동안 "?" 표시와 함께 유지). 시도했으면 True."""
+    if stock_reader is None or stock_due_in() > 0:
+        return False
+    started = _stock["tried"] = time.time()
+    try:
+        res = stock_reader.read_stock(live_reader._reader)
+    except Exception as e:  # StockError, ProcessLookupError, 예상 못 한 오류
+        _stock.update(err=str(e)[:80] or type(e).__name__, fails=_stock["fails"] + 1)
+        return True
+    _stock.update(res=res, err=None, fails=0)
+    try:
+        if res.get("complete") is not False:  # 불완전한 결과의 숫자는 직전 값이다: 나이를 갱신하지 않는다
+            _stock["t"] = time.time()
+            items = res.get("items") or {}
+            for key, when in list(_need["changed"].items()):
+                # 필요 수량이 바뀐 뒤 충분히 지나서 읽었고, 그 물건의 보유 수량이 변하는 중이 아니면 확인된 것
+                if started >= when + NEED_SETTLE and not (items.get(key) or {}).get("settling"):
+                    del _need["changed"][key]
+    except Exception:  # 이상한 모양의 결과: 그대로 넘기면 apply_stock 이 "읽기 불가" 로 처리한다
+        _stock["t"] = time.time()
+    return True
+
+
+def stock_due_in():
+    """다음 보유 수량 읽기까지 남은 초 (0 이하면 지금 읽을 차례). 기능이 없으면 아주 큰 값."""
+    if stock_reader is None:
+        return 1e9
+    # 계속 실패하면 조금 천천히 다시 시도 (2, 4, 8초): 주문 갱신을 방해하지 않되, 회복은 빨리 알아채게
+    return _stock["tried"] + min(STOCK_RETRY_MAX, STOCK_SECONDS * 2 ** min(_stock["fails"], 4)) - time.time()
+
+
+def stock_view():
+    """모델에 넣을 보유 수량: None(기능 없음/아직 안 읽음) | {"error": str} | read_stock() 결과
+    (+ "need_changed": 필요 수량이 방금 바뀌어 아직 "충분" 을 말할 수 없는 물건들).
+    읽기가 실패해도 마지막으로 완전히 읽은 값을 STOCK_MAX_AGE 동안은 complete=False("?") 로 보여 준다."""
+    if stock_reader is None:
+        return None
+    res = _stock["res"]
+    if res is not None and time.time() - _stock["t"] <= STOCK_MAX_AGE:
+        if isinstance(res, dict):
+            res = dict(res, need_changed=frozenset(_need["changed"]))
+            if _stock["err"] is not None:
+                res["complete"] = False
+        return res
+    if _stock["err"] is not None or res is not None:
+        return {"error": _stock["err"] or "오래된 값"}
+    return None
+
+
+# 상세 보기의 "어디에 있는지": (read_stock 키, 표시 이름)
+WHERE_LABELS = (("storage", "보관"), ("on_delivery_points", "납품대"), ("pockets_local", "내 주머니"),
+                ("in_machines", "기계"), ("loose_on_farm", "바닥"), ("on_vehicles", "차량"),
+                ("other_players", "다른 사람"), ("other", "기타"))
+HAVE_NOTE = "보유 = 내 주변 150m 안 공용 재고 · 상점 물건 제외"
+STOCK_FAIL_HINT = "보유 수량 읽기 불가"
+
+
+def apply_stock(totals, stock):
+    """합계 행에 보유 수량을 붙인다 -> (hint, legend 줄 목록, 보유 표시 여부).
+    stock 이 없거나 이상하면 행을 건드리지 않는다(필요 수량만 표시)."""
+    if stock is None:
+        return "", [], False
+    if not isinstance(stock, dict) or "error" in stock or not isinstance(stock.get("items"), dict):
+        return STOCK_FAIL_HINT, [], False
+    complete, local = bool(stock.get("complete")), bool(stock.get("local_player_known"))
+    unsure = stock.get("need_changed") or ()
+    rows, any_far, any_lost = [], False, False
+    for t in totals:
+        e = stock["items"].get(t["key"]) or {}
+        have, far, lost = int(e.get("have_total", 0)), int(e.get("far_last_seen", 0)), int(e.get("unplaced", 0))
+        text = str(have)
+        if far > 0 or lost > 0 or not local:
+            text = "~" + text       # 실제로는 더 있을 수 있음(먼 곳/위치 불명) / 먼 곳의 옛 값이 섞였을 수 있음
+        if not complete:
+            text += "?"
+        any_far, any_lost = any_far or far > 0, any_lost or lost > 0
+        parts = ["%s %d" % (label, int(e.get(k, 0))) for k, label in WHERE_LABELS if int(e.get(k, 0)) > 0]
+        if parts == ["보관 %d" % have]:
+            parts = []              # 전부 보관 중이면 따로 적지 않는다 (상세 보기가 너무 길어지지 않게)
+        if far > 0:
+            parts.append("먼 곳 %d(미포함)" % far)
+        if lost > 0:
+            parts.append("위치 불명 %d(미포함)" % lost)
+        if int(e.get("partial", 0)) > 0:
+            parts.append("쓰던 것 %d 포함" % int(e["partial"]))
+        rows.append({"have": have, "have_text": text, "where": " · ".join(parts),
+                     # 내 위치를 모르면 먼 곳의 옛 값이 섞여 부풀려졌을 수 있다 -> "충분" 표시를 하지 않는다.
+                     # 필요 수량이 방금 바뀐 물건(납품 직후)은 보유 수량이 따라올 때까지 "충분" 이라고 하지 않는다.
+                     "enough": have >= t["qty"] and local and t["key"] not in unsure})
+    for t, row in zip(totals, rows):  # 모든 행이 문제없이 만들어진 뒤에만 반영
+        t.update(row)
+    legend = []
+    if not local:
+        legend.append("~ : 내 위치를 알 수 없어 멀리 있는 재고를 구분하지 못함")
+    elif any_far and any_lost:
+        legend.append("~ : 멀리 있거나 위치를 알 수 없는 재고는 포함되지 않음")
+    elif any_lost:
+        legend.append("~ : 위치를 알 수 없는 재고는 포함되지 않음")
+    elif any_far:
+        legend.append("~ : 멀리 있는 재고는 포함되지 않음")
+    if not complete:
+        legend.append("? : 일부를 읽지 못해 직전 값 표시 중")
+    return "", legend, True
 
 
 def item_label(it):
@@ -133,6 +280,13 @@ def build_model(data):
             t["qty"] += it["qty"]
             t["orders"] += 1
     totals = sorted(totals.values(), key=lambda t: (-t["qty"], t["name"]))
+    try:  # 보유 수량 때문에 주문 합계가 깨지는 일은 없어야 한다
+        stock_hint, legend, has_stock = apply_stock(totals, data.get("stock") if orders else None)
+    except Exception:
+        for t in totals:
+            for k in ("have", "have_text", "where", "enough"):
+                t.pop(k, None)
+        stock_hint, legend, has_stock = STOCK_FAIL_HINT, [], False
     note = data.get("note", "")
     if data["source"] == "live":
         status, color = "● 실시간 (LIVE)", GREEN
@@ -157,17 +311,30 @@ def build_model(data):
         })
     return {"title": "필요한 물건 합계", "count": "주문 %d건" % len(orders), "status": status,
             "status_color": color, "note": note, "waiting": data["source"] == "none",
-            "totals": totals, "orders": cards}
+            "totals": totals, "orders": cards,
+            "stock_hint": stock_hint, "legend": legend, "have_note": HAVE_NOTE if has_stock else ""}
 
 
 def model_text(model, detail):
     lines = ["%s  (%s)" % (model["title"], model["count"]), model["status"]]
     if model["note"]:
         lines.append(model["note"])
+    if model["stock_hint"]:
+        lines.append("(%s)" % model["stock_hint"])
     if not model["totals"] and not model["waiting"]:
         lines.append("수락한 주문이 없습니다.")
     for t in model["totals"]:
-        lines.append("%4d  %s%s" % (t["qty"], t["name"], "  (주문 %d건)" % t["orders"] if t["orders"] > 1 else ""))
+        many = "  (주문 %d건)" % t["orders"] if t["orders"] > 1 else ""
+        if "have_text" in t:  # 보유 / 필요  이름
+            lines.append("%4s / %d  %s%s%s" % (t["have_text"], t["qty"], t["name"], many,
+                                               "  [충분]" if t["enough"] else ""))
+            if detail and t["where"]:
+                lines.append("        %s" % t["where"])
+        else:
+            lines.append("%4d  %s%s" % (t["qty"], t["name"], many))
+    lines += model["legend"]
+    if detail and model["have_note"]:
+        lines.append(model["have_note"])
     if detail and model["orders"]:
         lines.append("-- 주문별 --")
         for c in model["orders"]:
@@ -183,16 +350,28 @@ class Poller(threading.Thread):
         self.out, self.stop = out, threading.Event()
 
     def run(self):
+        data, next_orders = None, 0.0
         while not self.stop.is_set():
             t = time.time()
-            try:
-                data = fetch(lambda text: self.out.put(("progress", text)))
-            except BaseException as e:  # 절대 스레드가 죽지 않게
-                data = {"source": "none", "state": "error", "orders": [], "note": "오류: %s" % str(e)[:60]}
-            self.out.put(("data", data))
-            # 실시간이 안 될 때는 조금 천천히 다시 시도
-            wait = POLL_SECONDS if data["source"] in ("live", "stale") else 3.0
-            self.stop.wait(max(0.2, wait - (time.time() - t)))
+            if t >= next_orders:
+                try:
+                    data = fetch(lambda text: self.out.put(("progress", text)))
+                except BaseException as e:  # 절대 스레드가 죽지 않게
+                    data = {"source": "none", "state": "error", "orders": [], "note": "오류: %s" % str(e)[:60]}
+                # 주문 목록을 먼저 내보낸다: 보유 수량 읽기가 느리거나(첫 호출 ~1초) 실패해도 주문 표시는 늦어지지 않는다
+                self.out.put(("data", dict(data, stock=stock_view())))
+                # 실시간이 안 될 때는 조금 천천히 다시 시도
+                next_orders = t + (POLL_SECONDS if data["source"] in ("live", "stale") else 3.0)
+            live = data["source"] == "live"
+            try:  # 보유 수량: 같은 스레드에서, 주문과 따로 STOCK_SECONDS 마다 (주문을 방금 실시간으로 읽었을 때만)
+                if live and fetch_stock():
+                    self.out.put(("data", dict(data, stock=stock_view())))
+            except BaseException:
+                log_error("보유 수량 읽기 오류")
+            wait = next_orders - time.time()
+            if live:
+                wait = min(wait, stock_due_in())
+            self.stop.wait(max(0.2, wait))
 
 
 # ---------------------------------------------------------------- 창
@@ -553,19 +732,41 @@ class Overlay:
         self.l_count.config(text=m["count"])
         self.l_status.config(text=m["status"] + ("\n" + m["note"] if m["note"] else ""), fg=m["status_color"])
         body = self.body
+        if m["stock_hint"]:
+            tk.Label(body, text=m["stock_hint"], bg=BG, fg=DIM, font=self.f_small, anchor="w").pack(fill="x")
         if not m["totals"] and not m["waiting"]:
             tk.Label(body, text="수락한 주문이 없습니다.", bg=BG, fg=DIM, font=self.f_item, anchor="w").pack(fill="x")
         grid = tk.Frame(body, bg=BG)
         grid.pack(fill="x")
-        grid.columnconfigure(1, weight=1)
-        for r, t in enumerate(m["totals"]):
-            tk.Label(grid, text=str(t["qty"]), bg=BG, fg=ACCENT, font=self.f_qty, anchor="e", width=3).grid(
-                row=r, column=0, sticky="e")
-            tk.Label(grid, text=t["name"], bg=BG, fg=FG, font=self.f_item, anchor="w").grid(
-                row=r, column=1, sticky="w", padx=(8, 0))
+        grid.columnconfigure(2, weight=1)
+        r = 0
+        for t in m["totals"]:
+            if "have_text" in t:  # 보유 / 필요  이름  (보유 >= 필요 면 초록)
+                fg = GREEN if t["enough"] else FG
+                wide = max(4, len(t["have_text"]))  # "~123?" 처럼 길어도 잘리지 않게
+                # 이름이 아주 길면 줄을 바꿔서 창이 WIDTH 보다 넓어지지 않게 한다
+                wrap = max(60, (140 if t["orders"] > 1 else 168) - 10 * (wide - 4))
+                tk.Label(grid, text=t["have_text"], bg=BG, fg=fg, font=self.f_qty, anchor="e", width=wide).grid(
+                    row=r, column=0, sticky="e")
+                tk.Label(grid, text="/ %d" % t["qty"], bg=BG, fg=ACCENT, font=self.f_qty, anchor="w").grid(
+                    row=r, column=1, sticky="w", padx=(3, 0))
+            else:
+                fg, wrap = FG, 0
+                tk.Label(grid, text=str(t["qty"]), bg=BG, fg=ACCENT, font=self.f_qty, anchor="e", width=3).grid(
+                    row=r, column=0, columnspan=2, sticky="e")
+            tk.Label(grid, text=t["name"], bg=BG, fg=fg, font=self.f_item, anchor="w", justify="left",
+                     wraplength=wrap).grid(row=r, column=2, sticky="w", padx=(8, 0))
             if t["orders"] > 1:
                 tk.Label(grid, text="%d건" % t["orders"], bg=BG, fg=DIM, font=self.f_small, anchor="e").grid(
-                    row=r, column=2, sticky="e")
+                    row=r, column=3, sticky="e")
+            r += 1
+            if self.detail and t.get("where"):
+                tk.Label(grid, text=t["where"], bg=BG, fg=DIM, font=self.f_small, anchor="w", justify="left",
+                         wraplength=WIDTH - 40).grid(row=r, column=0, columnspan=4, sticky="w", padx=(14, 0))
+                r += 1
+        for line in m["legend"] + ([m["have_note"]] if self.detail and m["have_note"] else []):
+            tk.Label(body, text=line, bg=BG, fg=DIM, font=self.f_small, anchor="w", justify="left",
+                     wraplength=WIDTH - 24).pack(fill="x")
         if self.detail and m["orders"]:
             tk.Frame(body, bg="#3a3f4b", height=1).pack(fill="x", pady=(8, 4))
             for c in m["orders"]:
@@ -602,13 +803,41 @@ def _fake_orders(n):
                         "path": "/Test/Item%d" % (i * 3 + j)} for j in range(3)]} for i in range(n)]
 
 
+def _private_desktop():
+    """자가 시험용: 이 스레드를 "화면에 한 번도 표시되지 않는 별도의 데스크톱"으로 옮긴다.
+    Tk 는 프로그램의 첫 창을 만들 때 (숨겨진 창이어도) 그 창을 활성화해서, 같은 데스크톱에서 만들면
+    게임이 잠깐 포커스를 잃는다. 별도 데스크톱의 창은 사용자의 화면/포커스에 닿을 수 없다.
+    창을 하나도 만들기 전에 불러야 한다. 성공하면 True."""
+    _u32.CreateDesktopW.restype = wt.HANDLE
+    _u32.CreateDesktopW.argtypes = [wt.LPCWSTR, wt.LPCWSTR, ctypes.c_void_p, wt.DWORD, wt.DWORD, ctypes.c_void_p]
+    _u32.SetThreadDesktop.argtypes = [wt.HANDLE]
+    desk = _u32.CreateDesktopW("fd_overlay_selftest_%d" % os.getpid(), None, None, 0, 0x10000000, None)  # GENERIC_ALL
+    return bool(desk and _u32.SetThreadDesktop(desk))  # 프로세스가 끝나면 데스크톱도 사라진다
+
+
+def _watch_foreground(stop, seen):
+    """사용자의 진짜 데스크톱에서(이 스레드는 옮기지 않는다) 맨 앞 창을 계속 기록: (창, 프로세스 ID)."""
+    pid = wt.DWORD()
+    while not stop.is_set():
+        h = _u32.GetForegroundWindow()
+        _u32.GetWindowThreadProcessId(wt.HWND(h), ctypes.byref(pid))
+        seen.add((h, pid.value))
+        stop.wait(0.01)
+
+
 def selftest():
-    """창을 화면에 보이지 않게(숨김 + 완전 투명 + 화면 밖) 만들고 한 번 갱신한 뒤, 그릴 내용을 글자로 출력."""
+    """창을 화면에 보이지 않게(별도 데스크톱 + 숨김 + 완전 투명 + 화면 밖) 만들고 한 번 갱신한 뒤, 그릴 내용을 글자로 출력."""
     try:
         sys.stdout.reconfigure(encoding="utf-8")
     except Exception:
         pass
     fg_before = _u32.GetForegroundWindow()
+    fg_seen, fg_stop = set(), threading.Event()
+    watcher = threading.Thread(target=_watch_foreground, args=(fg_stop, fg_seen), daemon=True)
+    watcher.start()
+    if not _private_desktop():  # 같은 데스크톱에서 창을 만들면 게임 포커스를 뺏을 수 있으므로 만들지 않는다
+        print("selftest: 별도 데스크톱을 만들 수 없어 자가 시험을 하지 않습니다 (오류 %d)" % ctypes.get_last_error())
+        sys.exit(1)
     ov = Overlay(selftest=True)
     seen = []  # 시험 도중 창이 한 번이라도 보였는지
 
@@ -631,6 +860,20 @@ def selftest():
     t = time.time()
     data = fetch()
     first = time.time() - t
+    stock_times = []
+
+    def read_stock_twice():  # 실제 오버레이와 똑같이 백그라운드 스레드에서만 읽는다 (첫 읽기 ~1초, 그다음은 갱신)
+        for _ in range(2):
+            _stock["tried"] = 0.0
+            t0 = time.time()
+            fetch_stock()
+            stock_times.append(time.time() - t0)
+
+    if data["source"] == "live" and stock_reader is not None:
+        th = threading.Thread(target=read_stock_twice, daemon=True)
+        th.start()
+        th.join(60)
+    data["stock"] = stock_view()
     ov.model = build_model(data)
     for detail in (False, True):
         ov.detail = detail
@@ -647,6 +890,23 @@ def selftest():
         data["source"], sum(names), len(names),
         sum(1 for o in data["orders"] if o.get("npc_name")), len(data["orders"]),
         sum(1 for o in data["orders"] if o.get("place_name")), len(data["orders"])))
+    print("=== 보유 수량 ===")
+    sv = data["stock"]
+    if stock_reader is None:
+        print("stock: 사용 안 함 (stock_reader.py 없음) -> 필요 수량만 표시")
+    elif sv is None:
+        print("stock: 읽지 않음 (source=%s) -> 필요 수량만 표시" % data["source"])
+    elif "error" in sv:
+        print("stock: 읽기 불가 (%s) -> 필요 수량만 표시" % sv["error"])
+    else:
+        rows = [t for t in ov.model["totals"] if "have_text" in t]
+        print("stock: complete=%s local_player_known=%s, 물건 %d종 읽음, 주문 물건 중 충분 %d/%d, "
+              "첫 읽기 %.3fs, 갱신 %.4fs" % (sv["complete"], sv["local_player_known"], len(sv["items"]),
+                                        sum(1 for t in rows if t["enough"]), len(rows),
+                                        stock_times[0], stock_times[-1]))
+    fb = build_model(dict(data, stock={"error": "selftest"}))  # 보유 읽기 실패 -> 예전과 같은 "필요 수량만"
+    print("보유 읽기 실패 시: 힌트='%s', 보유 표시 행 %d개, 합계 행 %d개 (필요 수량만)" % (
+        fb["stock_hint"], sum(1 for t in fb["totals"] if "have_text" in t), len(fb["totals"])))
     # 높이 제한: 주문이 아주 많을 때(가짜 40건, 상세) 작업 영역을 넘지 않고 휠로 스크롤되는지
     print("=== 높이 제한 시험 (가짜 주문 40건, 상세) ===")
     ov.model = build_model({"source": "live", "orders": _fake_orders(40), "note": ""})
@@ -669,7 +929,12 @@ def selftest():
     print("window ever visible: %s (state=%s, alpha=%s, geometry=%s)" % (
         any(seen), ov.root.state(), ov.root.attributes("-alpha"), ov.root.geometry()))
     print("WS_EX_NOACTIVATE=%s TOOLWINDOW=%s" % (bool(ex & WS_EX_NOACTIVATE), bool(ex & WS_EX_TOOLWINDOW)))
-    print("foreground window unchanged: %s" % (_u32.GetForegroundWindow() == fg_before))
+    fg_stop.set()
+    watcher.join(2)
+    # 사용자의 데스크톱에서 본 맨 앞 창: 시험 내내 그대로였는지, 이 프로그램의 창이 맨 앞이 된 적이 있는지
+    print("foreground window unchanged: %s, ever taken by this program: %s (private desktop, %d window(s) seen in front)" % (
+        len(fg_seen) == 1 and next(iter(fg_seen))[0] == fg_before,
+        any(pid == os.getpid() for _h, pid in fg_seen), len(fg_seen)))
     print("first read: %.3fs, refresh: %.4fs" % (first, _time_fetch()))
     ov.quit()
 
