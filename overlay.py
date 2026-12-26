@@ -3,13 +3,21 @@
 
 게임 화면 위에 항상 떠 있는 작은 창으로, 수락한 주문에 필요한 물건의 합계를 실시간으로 보여 줍니다.
 게임 메모리를 "읽기만" 하며(live_reader.py), 게임/세이브 파일은 절대 건드리지 않습니다.
+물건/의뢰인/납품처 이름은 게임이 화면에 쓰는 글자를 그대로 읽어 온 것입니다(직접 번역한 표 없음).
+이름을 읽지 못한 경우에만 영어 내부 이름이 그대로 보입니다.
+
+필요한 것: Windows + Python 3 (추가 설치 없음). 다른 게임의 DLL 이나 세이브 파일은 쓰지 않습니다.
+게임이 꺼져 있거나 메인 메뉴/로딩 중이면 "대기 중"만 표시합니다(세이브 파일은 읽지 않습니다: 친구 방에
+참가했을 때 내 컴퓨터의 세이브는 다른 농장이라 틀린 목록이 되기 때문).
+시작하지 못하면 이유를 overlay_error.log 에 적고 알림 창으로 알려 줍니다.
 
     창 끌기            : 마우스 왼쪽 버튼으로 아무 곳이나 잡고 이동 (위치는 overlay_pos.json 에 기억)
     [상세] / [간단]    : 주문별 내역 보기 전환 (단축키 Ctrl+Alt+O)
+    마우스 휠          : 내용이 화면보다 길 때 스크롤
     [x] 또는 우클릭    : 종료
 
     python overlay.py             실행
-    python overlay.py --selftest  창을 만들고 한 번 갱신한 뒤, 표시 내용을 글자로 출력하고 종료
+    python overlay.py --selftest  창을 화면에 띄우지 않고 한 번 갱신한 뒤, 표시 내용을 글자로 출력하고 종료
 """
 import ctypes
 import json
@@ -18,78 +26,100 @@ import queue
 import sys
 import threading
 import time
-import tkinter as tk
+import traceback
 from ctypes import wintypes as wt
 
 sys.dont_write_bytecode = True
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
+ERROR_LOG = os.path.join(HERE, "overlay_error.log")
+_logged = [0]
 
-import farmers_orders as fo  # noqa: E402  (세이브 파일 읽기 + 한글 이름표)
-import live_reader  # noqa: E402  (게임 메모리 읽기)
+
+def log_error(what):
+    """지금 처리 중인 예외를 overlay_error.log 에 덧붙인다 (pythonw 로 실행하면 콘솔이 없어서 안 보이므로)."""
+    text = "[%s] %s\n%s\n" % (time.strftime("%Y-%m-%d %H:%M:%S"), what, traceback.format_exc())
+    _logged[0] += 1
+    if _logged[0] <= 20:  # 같은 오류가 반복돼도 파일이 끝없이 커지지 않게
+        try:
+            with open(ERROR_LOG, "a", encoding="utf-8") as f:
+                f.write(text)
+        except OSError:
+            pass
+    try:
+        sys.stderr.write(text)
+    except Exception:  # pythonw: sys.stderr 가 None
+        pass
+
+
+def _message_box(text):
+    # MB_ICONERROR | MB_SETFOREGROUND | MB_TOPMOST
+    ctypes.windll.user32.MessageBoxW(None, text, "납품 합계 오버레이", 0x10 | 0x10000 | 0x40000)
+
+
+def fatal(hint=""):
+    """시작 실패: 조용히 사라지지 않고 이유를 로그 파일 + 알림 창으로 알린다. (--selftest / import 시에는 창 없음)"""
+    exc = sys.exc_info()[1]
+    log_error("시작 실패")
+    if __name__ == "__main__" and "--selftest" not in sys.argv:
+        try:
+            _message_box("납품 합계 오버레이를 시작하지 못했습니다.\n\n%s%s: %s\n\n자세한 내용: %s" % (
+                hint + "\n\n" if hint else "", type(exc).__name__, str(exc)[:300], ERROR_LOG))
+        except Exception:
+            pass
+
+
+try:
+    if sys.version_info < (3, 8):
+        raise RuntimeError("Python 3.8 이상이 필요합니다 (지금: %s)" % sys.version.split()[0])
+    _hint = "Python 에 tkinter 가 없습니다. python.org 의 설치 파일로 Python 을 다시 설치해 주세요."
+    import tkinter as tk  # noqa: E402
+    _hint = "live_reader.py 를 불러오지 못했습니다. 압축을 모두 풀고, overlay.py 와 같은 폴더에 있는지 확인해 주세요."
+    import live_reader  # noqa: E402  (게임 메모리 읽기 - 이 파일 하나만 있으면 된다)
+except Exception:
+    fatal(_hint if sys.version_info >= (3, 8) else "")
+    if __name__ == "__main__":
+        sys.exit(1)
+    raise
 
 POS_FILE = os.path.join(HERE, "overlay_pos.json")
 POLL_SECONDS = 1.5
+GRACE_SECONDS = 12.0  # 실시간 읽기가 잠깐 실패해도 이 시간 동안은 마지막으로 읽은 목록을 그대로 둔다
 WIDTH = 300
+MARGIN = 8           # 화면(작업 영역) 가장자리와의 최소 간격
 FONT = "Malgun Gothic"
 BG, FG, DIM, ACCENT = "#15171c", "#f2f2f2", "#8c93a0", "#ffd166"
 GREEN, AMBER, RED = "#6fdc8c", "#ffb454", "#ff6b6b"
 
-# farmers_orders.KO 에 없는 이름 보충 (게임 안 표기와 조금 다를 수 있음). 없으면 영어 이름 그대로.
-KO_EXTRA = {
-    "Glazed Donut": "글레이즈 도넛", "Veggie Fritters": "채소 튀김", "Cornbread": "옥수수빵",
-    "Apple Jam": "사과잼", "Olive Oil": "올리브유", "Onion Rings": "어니언 링",
-    "Caramel Popcorn": "캐러멜 팝콘", "Lemonade": "레모네이드", "Olive": "올리브", "Lemon": "레몬",
-}
-KO_NPC = {
-    "Fred": "프레드", "Rita": "리타", "Mini Mart": "미니마트", "Video Rental": "비디오 대여점",
-    "School Cafeteria": "학교 급식실", "Motel": "모텔", "Community Center": "커뮤니티 센터",
-    "Factory": "공장",
-}
-
-
-def ko_item(en):
-    package = en.endswith(" Package")
-    base = en[:-8] if package else en
-    ko = fo.KO.get(base) or KO_EXTRA.get(base)
-    if not ko:
-        return en
-    return ko + (" " + fo.KO.get("Package", "상자") if package else "")
-
-
-def ko_npc(npc):
-    return KO_NPC.get(npc, npc)
-
 
 # ---------------------------------------------------------------- 데이터 (백그라운드 스레드)
-def _save_orders():
-    """(orders, 저장 시각 문자열) - 세이브 파일 기준. 실패하면 (None, 이유)."""
-    try:
-        path = fo.latest_save()
-        orders, _totals = fo.load(path)
-        stamp = time.strftime("%H:%M", time.localtime(os.path.getmtime(path)))
-        return [{"npc": o["npc"], "hours": o["hours"], "money": o["money"], "min_quality": o["min_quality"],
-                 "items": [{"en": it["en"], "qty": it["qty"]} for it in o["items"]]} for o in orders], stamp
-    except (SystemExit, Exception) as e:  # farmers_orders 는 세이브가 없으면 SystemExit 을 던진다
-        return None, str(e)
+_last_live = {"t": 0.0, "orders": None}  # 마지막으로 성공한 실시간 읽기
 
 
 def fetch(progress=None):
-    """현재 상태 한 번 읽기 -> {"source": "live"|"save"|"none", "orders": [...], "note": str}"""
-    reason = ""
+    """현재 상태 한 번 읽기 -> {"source": "live"|"stale"|"none", "orders": [...], "note": str}
+    세이브 파일은 읽지 않는다: 내 컴퓨터의 세이브는 지금 접속한 농장과 다를 수 있고(친구 방 참가),
+    그러면 그럴듯하지만 틀린 목록이 된다. 읽기가 잠깐 실패하면 마지막 실시간 목록을 GRACE_SECONDS 동안 유지한다."""
     try:
         orders = live_reader.read_orders(progress)
+        _last_live["t"], _last_live["orders"] = time.time(), orders
         return {"source": "live", "orders": orders, "note": ""}
     except ProcessLookupError:
-        reason = "게임이 실행 중이 아님"
+        state, reason = "waiting", "게임 실행 대기 중"
+        _last_live["orders"] = None  # 게임이 꺼졌다: 예전 목록을 붙잡고 있지 않는다
     except live_reader.OrderBoardNotFound:
-        reason = "게임 실행 중 · 주문 게시판 없음(메인 메뉴/로딩)"
+        state, reason = "noboard", "게임 실행 중 · 주문 게시판 대기 중 (메인 메뉴/로딩)"
     except Exception as e:  # 예상 못 한 오류도 창을 죽이지 않는다
-        reason = "실시간 읽기 실패: %s" % (str(e)[:60] or type(e).__name__)
-    orders, stamp = _save_orders()
-    if orders is None:
-        return {"source": "none", "orders": [], "note": reason}
-    return {"source": "save", "orders": orders, "note": reason, "saved": stamp}
+        state, reason = "error", "실시간 읽기 실패: %s" % (str(e)[:60] or type(e).__name__)
+    if _last_live["orders"] is not None and time.time() - _last_live["t"] <= GRACE_SECONDS:
+        return {"source": "stale", "state": state, "orders": _last_live["orders"], "note": ""}
+    _last_live["orders"] = None
+    return {"source": "none", "state": state, "orders": [], "note": reason}
+
+
+def item_label(it):
+    """게임이 표시하는 이름(live_reader 가 게임에서 읽은 것). 없으면 영어 내부 이름 그대로."""
+    return (it.get("name") or "").strip() or it["en"]
 
 
 def build_model(data):
@@ -98,42 +128,51 @@ def build_model(data):
     totals = {}
     for o in orders:
         for it in o["items"]:
-            t = totals.setdefault(it["en"], {"en": it["en"], "name": ko_item(it["en"]), "qty": 0, "orders": 0})
+            key = it.get("path") or it["en"]  # 합계는 표시 이름이 아니라 에셋 기준
+            t = totals.setdefault(key, {"key": key, "en": it["en"], "name": item_label(it), "qty": 0, "orders": 0})
             t["qty"] += it["qty"]
             t["orders"] += 1
     totals = sorted(totals.values(), key=lambda t: (-t["qty"], t["name"]))
+    note = data.get("note", "")
     if data["source"] == "live":
         status, color = "● 실시간 (LIVE)", GREEN
-    elif data["source"] == "save":
-        status, color = "▲ 세이브 파일 기준 (%s 저장) - 오래된 정보일 수 있음" % data.get("saved", "?"), AMBER
+    elif data["source"] == "stale":
+        status, color = "◌ 갱신 지연 · 방금 전 목록 표시 중", AMBER
+    elif data.get("state") in ("waiting", "noboard"):
+        status, color, note = "… " + note, DIM, ""
     else:
         status, color = "■ 읽을 수 없음", RED
     cards = []
     for o in sorted(orders, key=lambda o: (o["hours"] is None or o["hours"] < 0, o["hours"] or 0)):
         h = o["hours"]
+        npc = (o.get("npc_name") or "").strip() or o["npc"]
+        place = (o.get("place_name") or "").strip()
         cards.append({
-            "npc": ko_npc(o["npc"]),
+            "npc": npc,
+            "place": place if place != npc else "",
             "hours": "기한 없음" if h is None or h < 0 else "%d시간" % h,
             "urgent": h is not None and 0 <= h <= 6,
             "quality": o["min_quality"] or 0,
-            "items": [(it["qty"], ko_item(it["en"])) for it in o["items"]],
+            "items": [(it["qty"], item_label(it)) for it in o["items"]],
         })
     return {"title": "필요한 물건 합계", "count": "주문 %d건" % len(orders), "status": status,
-            "status_color": color, "note": data.get("note", ""), "totals": totals, "orders": cards}
+            "status_color": color, "note": note, "waiting": data["source"] == "none",
+            "totals": totals, "orders": cards}
 
 
 def model_text(model, detail):
     lines = ["%s  (%s)" % (model["title"], model["count"]), model["status"]]
     if model["note"]:
         lines.append(model["note"])
-    if not model["totals"]:
+    if not model["totals"] and not model["waiting"]:
         lines.append("수락한 주문이 없습니다.")
     for t in model["totals"]:
         lines.append("%4d  %s%s" % (t["qty"], t["name"], "  (주문 %d건)" % t["orders"] if t["orders"] > 1 else ""))
-    if detail:
+    if detail and model["orders"]:
         lines.append("-- 주문별 --")
         for c in model["orders"]:
-            lines.append("%s · %s · 최소 품질 %d" % (c["npc"], c["hours"], c["quality"]))
+            lines.append("%s%s · %s · 최소 품질 %d" % (c["npc"], " → " + c["place"] if c["place"] else "",
+                                                   c["hours"], c["quality"]))
             lines += ["    %3d  %s" % it for it in c["items"]]
     return "\n".join(lines)
 
@@ -149,10 +188,10 @@ class Poller(threading.Thread):
             try:
                 data = fetch(lambda text: self.out.put(("progress", text)))
             except BaseException as e:  # 절대 스레드가 죽지 않게
-                data = {"source": "none", "orders": [], "note": "오류: %s" % str(e)[:60]}
+                data = {"source": "none", "state": "error", "orders": [], "note": "오류: %s" % str(e)[:60]}
             self.out.put(("data", data))
             # 실시간이 안 될 때는 조금 천천히 다시 시도
-            wait = POLL_SECONDS if data["source"] == "live" else 3.0
+            wait = POLL_SECONDS if data["source"] in ("live", "stale") else 3.0
             self.stop.wait(max(0.2, wait - (time.time() - t)))
 
 
@@ -169,6 +208,41 @@ _u32.SetWindowLongPtrW.restype = ctypes.c_ssize_t
 _u32.SetWindowLongPtrW.argtypes = [wt.HWND, ctypes.c_int, ctypes.c_ssize_t]
 _u32.SetWindowPos.argtypes = [wt.HWND, wt.HWND, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, wt.UINT]
 _u32.GetForegroundWindow.restype = wt.HWND
+_u32.IsWindowVisible.argtypes = [wt.HWND]
+_u32.MonitorFromPoint.restype = ctypes.c_void_p
+_u32.MonitorFromPoint.argtypes = [wt.POINT, wt.DWORD]
+
+
+class _MONITORINFO(ctypes.Structure):
+    _fields_ = [("cbSize", wt.DWORD), ("rcMonitor", wt.RECT), ("rcWork", wt.RECT), ("dwFlags", wt.DWORD)]
+
+
+_u32.GetMonitorInfoW.argtypes = [ctypes.c_void_p, ctypes.POINTER(_MONITORINFO)]
+
+
+def work_rect(x, y, fallback):
+    """(left, top, right, bottom) of the work area (screen minus taskbar) of the monitor nearest to (x, y).
+    Any monitor, not only the primary one: a second monitor left of / above the primary has negative coordinates."""
+    try:
+        mi = _MONITORINFO()
+        mi.cbSize = ctypes.sizeof(mi)
+        mon = _u32.MonitorFromPoint(wt.POINT(int(x), int(y)), 2)  # MONITOR_DEFAULTTONEAREST
+        r = mi.rcWork
+        if mon and _u32.GetMonitorInfoW(mon, ctypes.byref(mi)) and r.bottom - r.top >= 200 and r.right - r.left >= 200:
+            return r.left, r.top, r.right, r.bottom
+    except Exception:
+        pass
+    return fallback
+
+
+def _int(v, default):
+    """설정 파일의 숫자: 숫자가 아니거나 터무니없으면 기본값."""
+    try:
+        if isinstance(v, bool):
+            return default
+        return max(-100000, min(100000, int(v)))
+    except (TypeError, ValueError, OverflowError):
+        return default
 
 
 def hotkey_thread(out):
@@ -197,12 +271,16 @@ class Overlay:
         root.configure(bg=BG)
         root.attributes("-topmost", True)
         root.attributes("-alpha", 0.86)
-        sw, sh = root.winfo_screenwidth(), root.winfo_screenheight()
-        x = cfg.get("x", sw - WIDTH - 24)
-        y = cfg.get("y", 24)
-        self.x = min(max(0, int(x)), max(0, sw - 60))
-        self.y = min(max(0, int(y)), max(0, sh - 40))
-        root.geometry("+%d+%d" % (self.x, self.y))
+        root.report_callback_exception = self._callback_error
+        sw = root.winfo_screenwidth()
+        # 저장된 자리를 "그 자리와 가장 가까운 모니터" 안으로만 맞춘다 (보조 모니터에 둔 자리도 그대로 유지)
+        self.x, self.y = self._clamp(_int(cfg.get("x"), sw - WIDTH - 24), _int(cfg.get("y"), 24), WIDTH)
+        self.vy = self.y        # y: 사용자가 놓은 자리, vy: 실제 표시 위치
+        self.area = None        # 시험용: (top, bottom) 작업 영역을 강제로 지정
+        self.clipped = False
+        if selftest:            # 자가 시험: 창을 절대 화면에 보이지 않게 (숨김 + 완전 투명 + 화면 밖)
+            root.attributes("-alpha", 0.0)
+        self._place()
 
         self.f_title = (FONT, 11, "bold")
         self.f_qty = (FONT, 13, "bold")
@@ -223,9 +301,16 @@ class Overlay:
         self.l_status = tk.Label(root, text="", bg=BG, fg=DIM, font=self.f_small, anchor="w", justify="left",
                                  wraplength=WIDTH - 20)
         self.l_status.pack(fill="x", padx=10)
-        self.body = tk.Frame(root, bg=BG, width=WIDTH)
-        self.body.pack(fill="both", padx=10, pady=(4, 10))
+        # 내용은 캔버스 안에 넣는다: 화면(작업 영역)보다 길어지면 높이를 자르고 마우스 휠로 스크롤
+        self.canvas = tk.Canvas(root, bg=BG, highlightthickness=0, bd=0, width=WIDTH - 20, height=1,
+                                yscrollincrement=24)
+        self.canvas.pack(padx=10, pady=(4, 0))
+        self.body = tk.Frame(self.canvas, bg=BG)
+        self.body_id = self.canvas.create_window(0, 0, window=self.body, anchor="nw")
+        self.l_more = tk.Label(root, text="", bg=BG, fg=DIM, font=self.f_small, anchor="e")
+        self.l_more.pack(fill="x", padx=10, pady=(0, 4))
         tk.Frame(root, bg=BG, width=WIDTH, height=1).pack()  # 최소 폭 고정
+        root.bind_all("<MouseWheel>", self._wheel)
 
         b_quit.bind("<ButtonRelease-1>", lambda e: self.quit())
         self.b_mode.bind("<ButtonRelease-1>", lambda e: self.toggle())
@@ -235,17 +320,19 @@ class Overlay:
         self.menu = None
 
         self._drag = (0, 0)
+        self.poller = None
         self.render()
         root.update_idletasks()
         self._no_activate(show=False)  # 보이기 전에 먼저 걸어서, 나타날 때도 게임 포커스를 뺏지 않게
+        if selftest:  # 창을 띄우지 않는다: 폴링 스레드/단축키/맨 위 유지도 없음 (selftest() 가 직접 갱신)
+            return
         root.deiconify()
         root.update_idletasks()
         self._no_activate()
 
         self.poller = Poller(self.q)
         self.poller.start()
-        if not selftest:
-            threading.Thread(target=hotkey_thread, args=(self.q,), daemon=True).start()
+        threading.Thread(target=hotkey_thread, args=(self.q,), daemon=True).start()
         root.after(100, self._pump)
         root.after(2000, self._keep_on_top)
 
@@ -282,8 +369,36 @@ class Overlay:
 
     def _keep_on_top(self):
         # 게임(테두리 없는 전체 화면)이 다시 위로 올라와도 보이도록, 포커스는 건드리지 않고 맨 위 유지
-        self._no_activate()
-        self.root.after(2000, self._keep_on_top)
+        try:
+            self._no_activate()
+        except Exception:
+            log_error("맨 위 유지 실패")
+        finally:  # 한 번 실패해도 다음 예약은 반드시 건다
+            self._again(2000, self._keep_on_top)
+
+    def _again(self, ms, fn):
+        try:
+            self.root.after(ms, fn)
+        except tk.TclError:  # 창이 이미 닫혔다
+            pass
+
+    def _callback_error(self, *exc):
+        """Tk 콜백 안의 예외: pythonw 에서는 보이지 않으므로 로그에 남기고 상태 줄에 표시한다."""
+        self._show_error("화면 처리 오류")
+
+    def _show_error(self, what):
+        log_error(what)
+        try:
+            self.l_status.config(text="■ %s - overlay_error.log 를 확인해 주세요" % what, fg=RED)
+        except Exception:
+            pass
+
+    def _clamp(self, x, y, width):
+        """(x, y) 를 가장 가까운 모니터의 작업 영역 안으로. 주 모니터가 아니어도 된다."""
+        root = self.root
+        left, top, right, bottom = work_rect(x + width // 2, y + 20,
+                                             (0, 0, root.winfo_screenwidth(), root.winfo_screenheight()))
+        return (min(max(x, left), max(left, right - width)), min(max(y, top), max(top, bottom - 40)))
 
     # ---- 끌기 / 버튼 / 메뉴
     def _bind_drag(self, w):
@@ -294,14 +409,64 @@ class Overlay:
         w.bind("<ButtonRelease-1>", self._drag_end)
 
     def _drag_start(self, e):
-        self._drag = (e.x_root - self.x, e.y_root - self.y)
+        self._drag = (e.x_root - self.x, e.y_root - self.vy)
 
     def _drag_move(self, e):
         self.x, self.y = e.x_root - self._drag[0], e.y_root - self._drag[1]
-        self.root.geometry("+%d+%d" % (self.x, self.y))
+        self.vy = self.y
+        self._place()
 
     def _drag_end(self, e):
+        # 화면 밖에 놓아도 다시 잡을 수 있게, 놓은 곳과 가장 가까운 모니터 안으로 되돌린다
+        self.x, self.y = self._clamp(self.x, self.y, max(WIDTH, self.root.winfo_width()))
+        self.vy = self.y
+        self._place()
         self._save_cfg()
+        self._fit()  # 새 자리(다른 모니터일 수도 있음)에 맞춰 높이를 다시 맞춘다
+
+    # ---- 위치 / 화면 높이에 맞추기 / 스크롤
+    def _place(self):
+        if self.selftest:
+            self.root.geometry("+-32000+-32000")  # 화면 밖
+        else:
+            self.root.geometry("+%d+%d" % (self.x, self.vy))
+
+    def _fit(self):
+        """내용 높이를 모니터 작업 영역 안으로 제한한다. 넘치면 잘라서 스크롤, 아래로 삐져나가면 위로 올린다."""
+        root, cv = self.root, self.canvas
+        root.update_idletasks()
+        need_w = max(WIDTH - 20, self.body.winfo_reqwidth())
+        need_h = max(1, self.body.winfo_reqheight())
+        top, bottom = self.area or work_rect(self.x + WIDTH // 2, self.y + 20,
+                                             (0, 0, root.winfo_screenwidth(), root.winfo_screenheight()))[1::2]
+        cv.config(width=need_w)
+        cv.itemconfigure(self.body_id, width=need_w)  # 행이 창 폭을 채우도록
+        root.update_idletasks()
+        chrome = root.winfo_reqheight() - cv.winfo_reqheight()  # 제목/상태/안내 줄 등 내용 밖의 높이
+        avail = max(60, bottom - top - 2 * MARGIN - chrome)
+        h = min(need_h, avail)
+        self.clipped = need_h > h
+        cv.config(height=h, scrollregion=(0, 0, need_w, need_h))
+        if not self.clipped:
+            cv.yview_moveto(0)
+        self._more()
+        root.update_idletasks()
+        total = chrome + h
+        self.vy = min(max(self.y, top + MARGIN), max(top + MARGIN, bottom - MARGIN - total))
+        self._place()
+        self.fit_info = {"content": need_h, "shown": h, "window": total, "top": self.vy, "work_area": (top, bottom)}
+
+    def _more(self):
+        if not self.clipped:
+            self.l_more.config(text="")
+        else:
+            a, b = self.canvas.yview()
+            self.l_more.config(text=("▲ " if a > 0.001 else "") + ("▼ " if b < 0.999 else "") + "마우스 휠로 스크롤")
+
+    def _wheel(self, e):
+        if self.clipped and e.delta:
+            self.canvas.yview_scroll(-2 if e.delta > 0 else 2, "units")
+            self._more()
 
     def _menu(self, e):
         """우클릭: 작은 팝업(자체 제작, 포커스 필요 없음)."""
@@ -336,7 +501,8 @@ class Overlay:
         self.render()
 
     def quit(self):
-        self.poller.stop.set()
+        if self.poller:
+            self.poller.stop.set()
         self._save_cfg()
         try:
             live_reader.close()
@@ -346,6 +512,14 @@ class Overlay:
 
     # ---- 갱신
     def _pump(self):
+        try:
+            self._pump_once()
+        except Exception:  # 여기서 죽으면 창이 "실시간" 표시인 채로 멈춘다 -> 오류를 표시하고 계속 돈다
+            self._show_error("화면 갱신 오류")
+        finally:
+            self._again(150, self._pump)
+
+    def _pump_once(self):
         changed = False
         try:
             while True:
@@ -365,7 +539,6 @@ class Overlay:
             pass
         if changed:
             self.render()
-        self.root.after(150, self._pump)
 
     def render(self):
         m = self.model
@@ -375,11 +548,12 @@ class Overlay:
         if m is None:
             self.l_count.config(text="")
             self.l_status.config(text=self.progress, fg=DIM)
+            self._fit()
             return
         self.l_count.config(text=m["count"])
         self.l_status.config(text=m["status"] + ("\n" + m["note"] if m["note"] else ""), fg=m["status_color"])
         body = self.body
-        if not m["totals"]:
+        if not m["totals"] and not m["waiting"]:
             tk.Label(body, text="수락한 주문이 없습니다.", bg=BG, fg=DIM, font=self.f_item, anchor="w").pack(fill="x")
         grid = tk.Frame(body, bg=BG)
         grid.pack(fill="x")
@@ -397,15 +571,20 @@ class Overlay:
             for c in m["orders"]:
                 row = tk.Frame(body, bg=BG)
                 row.pack(fill="x", pady=(3, 0))
-                tk.Label(row, text=c["npc"], bg=BG, fg=FG, font=self.f_card, anchor="w").pack(side="left")
+                # 오른쪽(기한/품질)을 먼저 배치: 자리가 모자라면 납품처 글자가 잘린다
                 tk.Label(row, text="품질 %d+" % c["quality"] if c["quality"] else "품질 무관", bg=BG, fg=DIM,
                          font=self.f_small).pack(side="right")
                 tk.Label(row, text=c["hours"], bg=BG, fg=RED if c["urgent"] else DIM,
                          font=self.f_small).pack(side="right", padx=(0, 8))
+                tk.Label(row, text=c["npc"], bg=BG, fg=FG, font=self.f_card, anchor="w").pack(side="left")
+                if c["place"]:
+                    tk.Label(row, text="→ " + c["place"], bg=BG, fg=DIM, font=self.f_small,
+                             anchor="w").pack(side="left", padx=(4, 0))
                 tk.Label(body, text="   ".join("%s ×%d" % (name, qty) for qty, name in c["items"]), bg=BG,
                          fg="#c9ced8", font=self.f_small, anchor="w", justify="left",
-                         wraplength=WIDTH - 24).pack(fill="x", padx=(8, 0))
+                         wraplength=WIDTH - 32).pack(fill="x", padx=(8, 0))
         self._bind_tree(self.root)
+        self._fit()
 
     def _bind_tree(self, w):
         self._bind_drag(w)
@@ -416,45 +595,82 @@ class Overlay:
                 self._bind_tree(c)
 
 
+def _fake_orders(n):
+    """높이 제한 시험용 가짜 주문 (화면에 표시되지 않는다)."""
+    return [{"npc": "Test %d" % i, "npc_name": None, "place_name": None, "hours": i, "money": 1, "min_quality": 10,
+             "items": [{"en": "Test Item %d" % (i * 3 + j), "name": None, "qty": j + 1,
+                        "path": "/Test/Item%d" % (i * 3 + j)} for j in range(3)]} for i in range(n)]
+
+
 def selftest():
-    """창을 실제로 만들고 한 번 갱신한 뒤, 그려진 내용을 글자로 출력하고 끝낸다."""
+    """창을 화면에 보이지 않게(숨김 + 완전 투명 + 화면 밖) 만들고 한 번 갱신한 뒤, 그릴 내용을 글자로 출력."""
     try:
         sys.stdout.reconfigure(encoding="utf-8")
     except Exception:
         pass
     fg_before = _u32.GetForegroundWindow()
     ov = Overlay(selftest=True)
-    t0 = time.time()
-    while ov.model is None and time.time() - t0 < 60:
-        ov.root.update()
-        time.sleep(0.05)
-    for detail in (False, True):
-        ov.detail = detail
-        ov.render()
-        ov.root.update()
-        time.sleep(0.3)
-        ov.root.update()
-        labels = []
+    seen = []  # 시험 도중 창이 한 번이라도 보였는지
+
+    def check():
+        ov.root.update_idletasks()
+        seen.append(bool(ov.root.winfo_viewable()) or bool(_u32.IsWindowVisible(ov._hwnd())))
+
+    def labels():
+        out = []
 
         def walk(w):
             for c in w.winfo_children():
                 if isinstance(c, tk.Label) and c.cget("text"):
-                    labels.append(c.cget("text"))
+                    out.append(c.cget("text"))
                 walk(c)
         walk(ov.root)
-        print("=== %s 모드: 창 %dx%d @ (%d,%d), 라벨 %d개 ===" % (
-            "상세" if detail else "간단", ov.root.winfo_width(), ov.root.winfo_height(),
-            ov.root.winfo_x(), ov.root.winfo_y(), len(labels)))
-        print(model_text(ov.model, detail) if ov.model else "(데이터 없음)")
+        return out
+
+    check()
+    t = time.time()
+    data = fetch()
+    first = time.time() - t
+    ov.model = build_model(data)
+    for detail in (False, True):
+        ov.detail = detail
+        ov.render()
+        check()
+        f = ov.fit_info
+        print("=== %s 모드: 내용 높이 %d, 표시 %d, 창 높이 %d (작업 영역 %d~%d), 라벨 %d개 ===" % (
+            "상세" if detail else "간단", f["content"], f["shown"], f["window"], f["work_area"][0],
+            f["work_area"][1], len(labels())))
+        print(model_text(ov.model, detail))
+    names = [bool(it.get("name")) for o in data["orders"] for it in o["items"]]
+    print("=== 이름 출처 ===")
+    print("source=%s, 게임에서 읽은 물건 이름 %d/%d, 의뢰인 이름 %d/%d, 납품처 이름 %d/%d" % (
+        data["source"], sum(names), len(names),
+        sum(1 for o in data["orders"] if o.get("npc_name")), len(data["orders"]),
+        sum(1 for o in data["orders"] if o.get("place_name")), len(data["orders"])))
+    # 높이 제한: 주문이 아주 많을 때(가짜 40건, 상세) 작업 영역을 넘지 않고 휠로 스크롤되는지
+    print("=== 높이 제한 시험 (가짜 주문 40건, 상세) ===")
+    ov.model = build_model({"source": "live", "orders": _fake_orders(40), "note": ""})
+    for area in (None, (0, 600)):
+        ov.area = area
+        ov.render()
+        check()
+        f = ov.fit_info
+        y0 = ov.canvas.yview()[0]
+        ov.root.event_generate("<MouseWheel>", delta=-120, when="now")
+        y1 = ov.canvas.yview()[0]
+        ov.root.event_generate("<MouseWheel>", delta=120, when="now")
+        top, bottom = f["work_area"]
+        print("작업 영역 %d~%d: 내용 %d -> 표시 %d, 창 %d~%d, 영역 안=%s, 스크롤 필요=%s, 휠 스크롤 동작=%s, 안내='%s'" % (
+            top, bottom, f["content"], f["shown"], f["top"], f["top"] + f["window"],
+            top <= f["top"] and f["top"] + f["window"] <= bottom, ov.clipped, y1 > y0, ov.l_more.cget("text")))
     ex = _u32.GetWindowLongPtrW(ov._hwnd(), GWL_EXSTYLE)
+    check()
     print("=== 창 상태 ===")
-    print("WS_EX_NOACTIVATE=%s TOPMOST=%s TOOLWINDOW=%s viewable=%s" % (
-        bool(ex & WS_EX_NOACTIVATE), bool(ex & WS_EX_TOPMOST), bool(ex & WS_EX_TOOLWINDOW),
-        bool(ov.root.winfo_viewable())))
+    print("window ever visible: %s (state=%s, alpha=%s, geometry=%s)" % (
+        any(seen), ov.root.state(), ov.root.attributes("-alpha"), ov.root.geometry()))
+    print("WS_EX_NOACTIVATE=%s TOOLWINDOW=%s" % (bool(ex & WS_EX_NOACTIVATE), bool(ex & WS_EX_TOOLWINDOW)))
     print("foreground window unchanged: %s" % (_u32.GetForegroundWindow() == fg_before))
-    ov.poller.stop.set()
-    ov.poller.join(10)
-    print("refresh time: %.4fs" % _time_fetch())
+    print("first read: %.3fs, refresh: %.4fs" % (first, _time_fetch()))
     ov.quit()
 
 
@@ -468,8 +684,12 @@ def main():
     if "--selftest" in sys.argv:
         selftest()
         return
-    ov = Overlay()
-    ov.root.mainloop()
+    try:
+        ov = Overlay()
+        ov.root.mainloop()
+    except Exception:
+        fatal()
+        sys.exit(1)
 
 
 if __name__ == "__main__":

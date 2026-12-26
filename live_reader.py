@@ -18,10 +18,22 @@ How the data is found (no hard-coded addresses, everything is re-discovered on e
      The FField/FProperty/UStruct member offsets themselves are calibrated at runtime.
      Fallback when reflection cannot be decoded: the layout observed on 2026-12-26; every read
      is sanity-checked (item pointers must resolve to /Game/... assets, plausible numbers).
+  5. Display names: the FText of the asset is decoded to its FTextId (namespace, key) - through
+     the loaded UStringTable when it is a string-table text - and looked up in the engine's live
+     display-string map (FTextLocalizationManager, found structurally in the exe's data). That map
+     is what the game renders from, so the names follow the game's language. Resolved names are
+     cached per object and re-read every NAMES_TTL seconds (language change).
 
 API:
-    read_orders(progress=None) -> [{"guid","npc","hours","money","min_quality",
-                                    "items":[{"en","qty","path"}]}]
+    read_orders(progress=None) -> [{"guid","npc","npc_name","npc_class","place_name","hours","money",
+                                    "min_quality","items":[{"en","name","qty","path"}]}]
+        "name" / "npc_name" / "place_name" are the strings the GAME ITSELF displays, in the game's
+        current language (item data asset "Name", requester npcData "Name", delivery point
+        "DefaultName"), read from the engine's live text tables - see "display names" below.
+        They are None when they cannot be read; nothing is ever translated here.
+        "en" / "npc" are internal names derived from the asset / class name (always present).
+        "money" is the raw Money field of the order = the BASE reward. It is NOT the payout the game
+        shows (the HUD / order paper showed about 6% more, e.g. 1648 -> 1,746); do not display it as such.
         progress: optional callable(str), called while the (about 1 s) initial locate runs
         raises ProcessLookupError  if the game is not running
         raises OrderBoardNotFound  if the game runs but no order board exists (main menu / loading)
@@ -43,23 +55,25 @@ import time
 from ctypes import wintypes as wt
 
 sys.dont_write_bytecode = True
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-try:
-    from farmers_orders import pretty_item, pretty_npc
-except Exception:  # fallback: same behaviour, without the Korean table
-    def pretty_item(path):
-        name = re.sub(r"^DA_(Vendor)?", "", path.rsplit(".", 1)[-1])
-        en = re.sub(r"(?<=[a-z])(?=[A-Z])", " ", name)
-        return en, en
 
-    def pretty_npc(sub):
-        m = re.search(r"NPC_Quest([A-Za-z]+)_C", sub or "")
-        return re.sub(r"(?<=[a-z])(?=[A-Z])", " ", m.group(1)) if m else "?"
+
+def pretty_item(path):
+    """Internal English name from the asset name: .../DA_VendorSweetCookies -> 'Sweet Cookies'."""
+    name = re.sub(r"^DA_(Vendor)?", "", path.rsplit(".", 1)[-1])
+    return re.sub(r"(?<=[a-z])(?=[A-Z])", " ", name)
+
+
+def pretty_npc(sub):
+    """Internal English name from the NPC class name: NPC_QuestVideoRental_C -> 'Video Rental'."""
+    m = re.search(r"NPC_Quest([A-Za-z]+)_C", sub or "")
+    return re.sub(r"(?<=[a-z])(?=[A-Z])", " ", m.group(1)) if m else "?"
+
 
 EXE = "FarmersDiary-Win64-Shipping.exe"
 BOARD_CLASS = "BP_OrderBoard_C"
 ACCEPTED_PROP = "AcceptedOrders"
 RETRY_SECONDS = 4.0  # while there is no order board (main menu), look again at most this often
+NAMES_TTL = 30.0     # resolved display names are re-read this often (the game language can change)
 
 # layout observed on 2026-12-26 (three independent readers agreed); only used if reflection fails
 _FIXED_ACCEPTED = 0x308
@@ -218,6 +232,7 @@ class LiveReader:
         self.ready = False
         self.names = {}
         self.info = {}
+        self._names_reset()
 
     # ---------------------------------------------------------------- globals
     def _open(self):
@@ -617,6 +632,8 @@ class LiveReader:
                 inst.sort(key=lambda o: (self.obj_name(o[6]) != "PersistentLevel", -o[2]))
             self.board, self.board_index, self.board_name = inst[0][0], inst[0][2], (inst[0][4], inst[0][5])
             how = "object table (%d objects)" % len(objs)
+            self._names_reset()
+            self._collect_string_tables(objs)
         else:
             boards = self._boards_via_world()
             if not boards:
@@ -625,6 +642,7 @@ class LiveReader:
             self.board, h = boards[0]
             self.cls, self.board_index, self.board_name = h[3], h[2], (h[4], h[5])
             how = "UWorld walk"
+            self._names_reset()
         self.board_outer = self._header(self.board)[6]
         t2 = time.time()
 
@@ -653,6 +671,248 @@ class LiveReader:
                                "layout": round(time.time() - t2, 3)},
         })
         self._log(json.dumps(self.info, indent=1))
+
+    # ---------------------------------------------------------------- display names (game's own text)
+    # Layouts of this UE 5.8 build (found empirically 2026-12-26). Every step is validated and gives
+    # None - never a guess - when it does not fit:
+    #   FText               {TextData*, uint32 flags}; TextData: +0 vtable, +8 refcount, +0x10 revision
+    #     string-table text +0x18 RefData*: +8 FName TableId, +0x10 uint32 Key,
+    #                       +0x18 FStringTableEntry* and +0x28 display-string* (both null until shown once)
+    #     plain text        +0x18 FTextId {uint32 namespace, uint32 key}, +0x20 FString source,
+    #                       +0x30 display-string*
+    #   display string      +8 FString (UTF-16)
+    #   UStringTable        +0x28 FStringTable*;  FStringTable: +0x14 namespace, +0x18 TSparseArray of
+    #                       0x20-byte {+0 Key, +8 FStringTableEntry*, +0x10 refcount block}
+    #   FStringTableEntry   +0x10 FString source, +0x20 FTextId
+    #   live display map    TMap<FTextId, {display-string*, ...}> in the exe's data: TSparseArray header
+    #                       {Data, Num, Max}, alloc bits @+0x20 (NumBits == Num @+0x28), hash @+0x40
+    #                       (size 2^n @+0x48); 0x20-byte elements {+0 ns, +4 key, +8 display-string*}
+    def _names_reset(self):
+        self._nm = {}             # (kind, object address, check) -> display name or None
+        self._nm_time = 0.0
+        self._nm_props = {}       # (class, property, type) -> (offset, size) or None
+        self._nm_tables = {}      # TableId -> FStringTable address
+        self._nm_keys = {}        # FStringTable address -> (namespace, {key: entry address})
+        self._nm_disp = None      # {(namespace, key): display-string address}; None = not loaded
+        self._nm_disp_hdr = 0     # address of the map's TSparseArray header (kept between reloads)
+        self._nm_super = None     # UStruct::SuperStruct offset; 0 = could not be calibrated
+        self._nm_stats = {"table": 0, "cached": 0, "source": 0, "agree": 0, "differ": 0, "none": 0}
+
+    def _collect_string_tables(self, objs):
+        cls_is = {}
+        for o in objs:
+            c = o[3]
+            if c not in cls_is:
+                cls_is[c] = self.obj_name(c) == "StringTable"
+            if cls_is[c] and not o[1] & 0x10:
+                tbl = self.p.u64(o[0] + 0x28)
+                if _isptr(tbl):
+                    self._nm_tables[self.obj_path(o[0])] = tbl
+        self.info["string tables"] = len(self._nm_tables)
+
+    def _fstring(self, d, off=0):
+        """FString {TCHAR*, int32 Num, int32 Max} inside blob d -> str, or None if it is not one."""
+        if not d or len(d) < off + 16:
+            return None
+        ptr, num, mx = struct.unpack_from("<Qii", d, off)
+        if num == 0 and mx >= 0 and (ptr == 0 or _isptr(ptr)):
+            return ""
+        if not (0 < num <= mx and num <= 8192 and _isptr(ptr & ~1) and not ptr & 1):
+            return None
+        raw = self.p.read(ptr, num * 2)
+        if not raw or raw[-2:] != b"\0\0":
+            return None
+        try:
+            s = raw[:-2].decode("utf-16-le")
+        except UnicodeDecodeError:
+            return None
+        return None if "\0" in s else s
+
+    def _display_string(self, addr):
+        return self._fstring(self.p.read(addr + 8, 16)) if _isptr(addr) else None
+
+    def _super_offset(self):
+        """UStruct::SuperStruct offset: the one that leads from the order board class to Actor and Object."""
+        if self._nm_super is None:
+            self._nm_super = 0
+            for off in [0x40] + [x for x in range(0x28, 0x70, 8) if x not in (0x40, self.o_child)]:
+                c, seen = self.cls, []
+                while len(seen) < 32:
+                    c = self.p.u64(c + off)
+                    if not _isptr(c):
+                        break
+                    seen.append(self.obj_name(c))
+                    if seen[-1] == "Object":
+                        break
+                if seen and seen[-1] == "Object" and "Actor" in seen:
+                    self._nm_super = off
+                    break
+            self.info["UStruct.SuperStruct"] = hex(self._nm_super) if self._nm_super else "not found"
+        return self._nm_super
+
+    def _prop(self, cls, name, type_name):
+        """(offset, size) of property `name` (FFieldClass `type_name`) of class `cls` or a super class."""
+        key = (cls, name, type_name)
+        if key not in self._nm_props:
+            found, sup, c, depth = None, self._super_offset(), cls, 0
+            while sup and _isptr(c) and depth < 32 and not found:
+                for n, d, _a in self._fields(c):
+                    if n == name or (n.startswith(name + "_") and re.match(r"_\d+_[0-9A-F]{32}$", n[len(name):])):
+                        fc, = struct.unpack_from("<Q", d, 8)  # FField::ClassPrivate -> FFieldClass (FName @+8)
+                        t = self.p.read(fc + 8, 4) if _isptr(fc) else None
+                        if t and self.name(struct.unpack("<I", t)[0]) == type_name:
+                            found = (struct.unpack_from("<i", d, self.o_poff)[0],
+                                     struct.unpack_from("<i", d, self.o_psize)[0])
+                            break
+                c, depth = self.p.u64(c + sup), depth + 1
+            self._nm_props[key] = found
+        return self._nm_props[key]
+
+    def _display_header(self, d):
+        """TSparseArray/TSet header of a display-string map candidate -> (data, num, hash size) or None."""
+        q = struct.unpack_from("<10Q", d)
+        num, mx, hs = q[1] & 0xFFFFFFFF, q[1] >> 32, q[9] & 0xFFFFFFFF
+        if (_isptr(q[0]) and 2000 <= num <= mx <= 5000000 and (q[5] & 0xFFFFFFFF) == num and _isptr(q[4])
+                and _isptr(q[8]) and hs >= 16 and not hs & (hs - 1)):
+            return q[0], num, hs
+        return None
+
+    def _display_map(self):
+        """{(namespace, key): display-string address} - what the game renders from right now."""
+        if self._nm_disp is not None:
+            return self._nm_disp
+        p, t0, best = self.p, time.time(), None
+        d = p.read(self._nm_disp_hdr, 0x50) if self._nm_disp_hdr else None
+        hdr = self._display_header(d) if d else None
+        if hdr:
+            best = hdr
+        else:  # structural scan: the biggest such map whose first elements point at real strings
+            self._nm_disp_hdr = 0
+            for va, vsize in self.sections:
+                data = self._read_section(va, vsize)
+                n = len(data) // 8
+                qs = struct.unpack_from("<%dQ" % n, data)
+                lo, hi = p.base, p.base + p.size
+                for i in range(n - 10):
+                    q = qs[i]
+                    if q < 0x10000 or q & 7 or lo <= q < hi or q >= 0x7FFFFFFF0000:
+                        continue
+                    num = qs[i + 1] & 0xFFFFFFFF
+                    if num < 2000 or (qs[i + 5] & 0xFFFFFFFF) != num or (best and num <= best[1]):
+                        continue
+                    hdr = self._display_header(data[i * 8:i * 8 + 0x50])
+                    head = p.read(hdr[0], 0x20 * 24) if hdr else None
+                    if not head:
+                        continue
+                    ok = sum(1 for _ns, _k, ds, _r, _h, _nx, hidx in struct.iter_unpack("<IIQIIiI", head)
+                             if hidx < hdr[2] and self._display_string(ds))
+                    if ok >= 22:
+                        best, self._nm_disp_hdr = hdr, p.base + va + i * 8
+        table = {}
+        if best:
+            raw = p.read(best[0], best[1] * 0x20) or b""
+            for ns, key, ds, _r, _h, _nx, _hi in struct.iter_unpack("<IIQIIiI", raw):
+                if ds and not ds & 7:
+                    table[(ns, key)] = ds
+        self.info["display-string map"] = ("exe+0x%X, %d entries, %.3fs" % (
+            self._nm_disp_hdr - p.base, len(table), time.time() - t0)) if table else "not found"
+        self._nm_disp = table
+        return table
+
+    def _table_keys(self, tbl):
+        if tbl not in self._nm_keys:
+            ns, keys = None, {}
+            d = self.p.read(tbl + 0x10, 0x18)
+            if d:
+                ns, = struct.unpack_from("<I", d, 4)
+                data, num, mx = struct.unpack_from("<Qii", d, 8)
+                if 0 < num <= mx <= 1000000 and _isptr(data):
+                    for key, _pad, ent, ctrl, _nx, _hi in struct.iter_unpack("<IIQQiI", self.p.read(data, num * 0x20) or b""):
+                        if _isptr(ent) and _isptr(ctrl):
+                            keys[key] = ent
+            self._nm_keys[tbl] = (ns, keys)
+        return self._nm_keys[tbl]
+
+    def _table_entry(self, ent):
+        """FStringTableEntry -> (source string, FTextId) or (None, None)."""
+        d = self.p.read(ent, 0x28) if _isptr(ent) else None
+        if not d:
+            return None, None
+        src = self._fstring(d, 0x10)
+        return (src, struct.unpack_from("<II", d, 0x20)) if src is not None else (None, None)
+
+    def _ftext(self, addr):
+        """The string the game displays for the FText at addr (current language), or None."""
+        td = self.p.u64(addr)
+        d = self.p.read(td, 0x38) if _isptr(td) else None
+        if not d:
+            return None
+        src = textid = cached = None
+        q, = struct.unpack_from("<Q", d, 0x18)
+        rd = self.p.read(q, 0x30) if _isptr(q) else None
+        kind = None
+        if rd:  # string-table text?
+            nid, num, key = struct.unpack_from("<III", rd, 8)
+            tid = self.name(nid, num) if (nid >> 16) < len(self.blocks) else ""
+            if tid in self._nm_tables or tid.startswith("/"):
+                kind = "table"
+                ent_cached, ds_cached = struct.unpack_from("<Q", rd, 0x18)[0], struct.unpack_from("<Q", rd, 0x28)[0]
+                cached = self._display_string(ds_cached)
+                tbl = self._nm_tables.get(tid)
+                if tbl:
+                    keys = self._table_keys(tbl)[1]
+                    if key in keys:
+                        src, textid = self._table_entry(keys[key])
+                if src is None:
+                    src, textid = self._table_entry(ent_cached)
+        if kind is None:  # plain text
+            src = self._fstring(d, 0x20)
+            if src is None:
+                return None
+            textid = struct.unpack_from("<II", d, 0x18)
+            cached = self._display_string(struct.unpack_from("<Q", d, 0x30)[0])
+        disp, st = self._display_map(), self._nm_stats
+        live = self._display_string(disp.get(textid, 0)) if textid else None
+        if live is not None:
+            st["table"] += 1
+            if cached is not None:
+                st["agree" if cached == live else "differ"] += 1
+            return live
+        if cached is not None:  # the string the game rendered last for this very text
+            st["cached"] += 1
+            return cached
+        if src is not None and disp and textid:  # no translation entry: the engine shows the source text
+            st["source"] += 1
+            return src
+        return None
+
+    def _display_name(self, kind, obj, check):
+        """Display name of an order item ("item"), requester actor ("npc") or delivery point ("place"),
+        cached per object; None when it cannot be read. Never raises."""
+        now = time.time()
+        if now - self._nm_time > NAMES_TTL:  # re-read everything now and then: the language can change
+            self._nm, self._nm_disp, self._nm_time = {}, None, now
+        key = (kind, obj, check)
+        if key in self._nm:
+            return self._nm[key]
+        name = None
+        try:
+            h = self._header(obj)
+            if h and kind == "npc":  # actor.npcData -> BP_NPCData_C asset (DA_Eddie ...) .Name
+                pr = self._prop(h[3], "npcData", "ObjectProperty")
+                obj = self.p.u64(obj + pr[0]) if pr and pr[1] == 8 else 0
+                h = self._header(obj)
+            if h:
+                pr = self._prop(h[3], "DefaultName" if kind == "place" else "Name", "TextProperty")
+                if pr and pr[1] == 16:
+                    name = self._ftext(obj + pr[0])
+        except (struct.error, TypeError, IndexError, KeyError, ValueError, UnicodeError):
+            name = None
+        if not name or not name.strip():
+            name = None
+            self._nm_stats["none"] += 1
+        self._nm[key] = name
+        return name
 
     def _reflect(self, ids):
         self.o_child, self.o_fnext, self.o_fname = self._calibrate(
@@ -725,18 +985,26 @@ class LiveReader:
                     raise _Stale("ingredient item is not an asset")
                 if not 0 <= qty <= 1000000:
                     raise _Stale("implausible quantity %d" % qty)
-                items.append({"en": pretty_item(path or "?")[1], "qty": qty, "path": path})
+                items.append({"en": pretty_item(path), "name": self._display_name("item", item, path),
+                              "qty": qty, "path": path})
             hours, minq = i32("RemainingHours"), i32("MinQuality")
             if not (-1 <= hours <= 1000000 and 0 <= minq <= 100000):
                 raise _Stale("implausible order values")
             npc_obj = ptr("OrderCollecter")
-            npc = pretty_npc(self.obj_name(npc_obj)) if npc_obj else "?"
-            if npc == "?" and npc_obj:  # instance not named after its class -> use the class name
-                hh = self._header(npc_obj)
-                npc = pretty_npc(self.obj_name(hh[3])) if hh else "?"
+            hh = self._header(npc_obj) if npc_obj else None
+            npc_class = self.obj_name(hh[3]) if hh else None
+            # class name first: some instances are named after the base class (NPC_QuestBase_C_3 is a
+            # NPC_QuestWendellsPlace_C), so the instance name would give "Base"
+            npc = pretty_npc(npc_class)
+            if npc == "?" and npc_obj:
+                npc = pretty_npc(self.obj_name(npc_obj))
+            place_obj = ptr("DeliveryPoint") if "DeliveryPoint" in o else 0
             orders.append({
                 "guid": rec[o["OrderGuid"][0]:o["OrderGuid"][0] + 16].hex(),
                 "npc": npc,
+                "npc_name": self._display_name("npc", npc_obj, npc_class) if hh else None,
+                "npc_class": npc_class,
+                "place_name": self._display_name("place", place_obj, None) if place_obj else None,
                 "hours": hours,
                 "money": i32("Money"),
                 "min_quality": minq,
