@@ -12,6 +12,11 @@ game, no window is opened, nothing is installed. Python standard library only.
                                           "far_last_seen", "partial", "unplaced",
                                           "settling"}}}
     info(reader=None)       -> diagnostics of the last pass (counters, timings, raw totals)
+    read_core_stock(reader=None) -> the same stock per ITEM asset in the item's own Quantity unit
+                               (uses left in containers, single pieces), including what production
+                               benches hold in their own arrays / counters. Counted in the SAME pass
+                               as read_stock() (see read_core_stock; switched on by its first call
+                               or enable_core_stock(); read_stock() itself is unchanged by it)
     StockError              -> no trustworthy result can be produced right now
     ProcessLookupError      -> the game is not running
 
@@ -106,6 +111,13 @@ _K = {k: i for i, k in enumerate(KEYS)}
 _KINDS = (("BP_Item_C", "item"), ("BP_Crate_C", "crate"), ("BP_VendorItemDataAsset_C", "vasset"),
           ("BP_OrderPointItemContainer_C", "box"), ("BP_PhysicalVendor_C", "vendor"),
           ("PlayerController", "pc"))
+# Only for read_core_stock(): objects that hold stock outside item actors / crates. They are kept
+# apart from the tracked set, so nothing about them can change what read_stock() counts.
+_BENCH_KINDS = ("benchcomp", "benchactor", "ovencfg")
+CORE_KEYS = ("amount", "units", "partial", "in_benches", "far", "unplaced", "uses", "uses_units")
+_CZERO = (0,) * len(CORE_KEYS)
+_GUID = re.compile(r"_\d+_[0-9A-F]{32}$")
+_core_enabled = [False]
 
 
 class StockError(RuntimeError):
@@ -120,7 +132,7 @@ class _Invalid(Exception):
     """The cached layout does not describe the game's memory (any more)."""
 
 
-def _debounce(pub, cand, raw, now, hold=DEBOUNCE_SECONDS, cap=MAX_SETTLE_SECONDS):
+def _debounce(pub, cand, raw, now, hold=DEBOUNCE_SECONDS, cap=MAX_SETTLE_SECONDS, zero=_ZERO):
     """Per item: a changed have_total is published only after it was identical on >= 2 consecutive
     reads spanning `hold` seconds, or - when it keeps changing - `cap` seconds after it first
     differed from the published one (then the latest read). The other fields (where the units are,
@@ -128,7 +140,7 @@ def _debounce(pub, cand, raw, now, hold=DEBOUNCE_SECONDS, cap=MAX_SETTLE_SECONDS
     pub / cand are updated in place; records are tuples in KEYS order;
     cand[path] = (have_total, first read with it, reads with it, first read that differed)."""
     for path in set(raw) | set(pub) | set(cand):
-        rec, old = raw.get(path, _ZERO), pub.get(path, _ZERO)
+        rec, old = raw.get(path, zero), pub.get(path, zero)
         if rec[0] == old[0]:
             cand.pop(path, None)
             publish = rec != old
@@ -161,6 +173,13 @@ class _Stock:
         self.last_complete = 0.0
         self.pub_local, self.local_cand = False, None
         self.first_seen, self._fs_pass = {}, {}
+        self.benches = {}
+        self._core_reset()
+
+    def _core_reset(self):
+        """Per-item-asset stock (read_core_stock): forget everything published and every cache."""
+        self.cpub, self.ccand, self.c_started, self.c_last, self.c_complete = {}, {}, False, 0.0, False
+        self._bf, self._bl, self._ft, self._cpaths, self._ogroups = {}, {}, {}, {}, None
 
     # ------------------------------------------------------------ names (never cache a failed read)
     def _name(self, nid, num=0):
@@ -280,6 +299,15 @@ class _Stock:
                 if base in names:
                     k = kind
                     break
+            if k is None:       # holders of bench stock (names only: no extra reads)
+                if "ActorComponent" in names:
+                    if any(n.startswith("FD") and n.endswith("BenchComponent") for n in names):
+                        k = "benchcomp"
+                elif "Actor" in names:
+                    if any(n.endswith("Bench_C") or n.endswith("Bench") for n in names):
+                        k = "benchactor"
+                elif "FDOvenConfig" in names:
+                    k = "ovencfg"
             self._kinds[cls] = k
         return k
 
@@ -469,7 +497,9 @@ class _Stock:
                 except _ReadFail:
                     why = "unreadable"
                 else:
-                    if k:
+                    if k in _BENCH_KINDS:
+                        self.benches[addr] = (index, cls, k)
+                    elif k:
                         self.tracked[addr] = (index, cls, k)
                         if k not in ("item", "crate"):
                             self.static_dirty = True
@@ -512,7 +542,9 @@ class _Stock:
         slots = self._slots(True)
         old = getattr(self, "tracked", None) or {}
         keep = (old, getattr(self, "pending", {}), getattr(self, "slots", []))
+        keep_benches = self.benches
         self.tracked, self.pending, self.slots, self.static_dirty = {}, {}, slots, True
+        self.benches = {}
         try:
             for ci, chunk in enumerate(slots):
                 base = ci << 16
@@ -521,6 +553,7 @@ class _Stock:
                         self._track(a, base + i, now)
         except BaseException:       # never leave a half-built set behind: back to the previous one
             self.tracked, self.pending, self.slots = keep
+            self.benches = keep_benches
             raise
         for a, (index, _why, _since) in self.pending.items():
             t = old.get(a)      # known before, header unreadable now: keep it (its slot still points at it)
@@ -589,6 +622,8 @@ class _Stock:
         self.pub_local, self.local_cand = False, None
         self.counters = {}
         self.tracked = {}
+        self.benches = {}
+        self._core_reset()
         self._full_sync(now)
         self.diag["setup_seconds"] = round(time.time() - t0, 3)
 
@@ -886,6 +921,7 @@ class _Stock:
               "shop_display": 0, "crate_quantity_mismatch": 0, "stack_actors": 0, "failed_actors": 0,
               "violations": 0, "retracked": 0, "c2w_n": 0, "c2w_ok": 0, "unplaced": 0}
         raw = {}
+        entries = [] if _core_enabled[0] else None      # read_core_stock(): what was counted, per actor
         for a, (idx, cls, kind) in list(self.tracked.items()):
             if kind == "item":
                 d = p.read(a, o["item_size"])
@@ -923,6 +959,7 @@ class _Stock:
                     part, far = self._where(a, idx, d, flags, kind, me_char, me_loc, st)
                     n = 1 if qty <= unit else -(-qty // unit)   # a stack actor stands for several units
                     partial = 1 if qty < unit else 0
+                    amount = qty
                     st["item_actors"] += 1
                     st["stack_actors"] += n > 1
                 else:
@@ -953,6 +990,7 @@ class _Stock:
                     paths, unit = self._core_paths(core)
                     part, far = self._where(a, idx, d, flags, kind, me_char, me_loc, st)
                     n, partial = len(fills), sum(1 for v in fills if v < unit)
+                    amount = sum(fills)
                     st["crates_with_items"] += 1
             except _ReadFail:
                 st["failed_actors"] += 1
@@ -961,6 +999,8 @@ class _Stock:
                 st[part] += n
                 if part != "unplaced":
                     continue
+            if entries is not None:
+                entries.append((a, cls, core, amount, n, partial, part, far, kind))
             for path in paths:
                 e = raw.get(path)
                 if e is None:
@@ -989,7 +1029,341 @@ class _Stock:
         if not st["failed"]:        # a rejected pass must not leave anything behind
             self.first_seen.update(self._fs_pass)
         self._fs_pass = {}
+        st["cores"] = None
+        if entries is not None and not st["failed"]:
+            # Extra numbers of the same pass for read_core_stock(). Whatever goes wrong in here only
+            # makes THOSE numbers unavailable: the read_stock() result above is already complete.
+            t2, err = time.time(), None
+            for attempt in range(2):        # bench arrays change while a bench works: one more try
+                try:
+                    st["cores"], err = self._cores(entries, me_loc, now), None
+                    break
+                except Exception as e:      # really anything: read_stock() must not depend on this
+                    err = repr(e)
+            self.diag["cores_error"] = err
+            self.diag["cores_seconds"] = round(time.time() - t2, 4)
+            self.diag["bench_objects"] = len(self.benches)
         return {k: tuple(v) for k, v in raw.items()}, st
+
+    # ------------------------------------------------------------ per item asset (read_core_stock)
+    def _ptype(self, d):
+        """Type name of an FProperty blob ("IntProperty", "ArrayProperty" ...) - cached per type."""
+        fc, = struct.unpack_from("<Q", d, 8)
+        t = self._ft.get(fc)
+        if t is None:
+            b = self.r.p.read(fc, 16) if _isptr(fc) else None
+            if not b:
+                raise _ReadFail("property type unreadable")
+            for off in (8, 0):          # FFieldClass::Name (behind / at the start, by engine version)
+                t = self._name(struct.unpack_from("<I", b, off)[0])
+                if t.endswith("Property"):
+                    break
+            else:
+                raise _Invalid("property type not recognised")
+            self._ft[fc] = t
+        return t
+
+    def _pfields(self, ustruct):
+        """Like _fields, for the bench data: an FProperty that ends right at the end of a readable
+        page (seen on BP_JamAndJuiceBench_C) is read as far as it goes, padded with zeros."""
+        r, p = self.r, self.r.p
+        out, f = [], self._u64(ustruct + r.o_child)
+        while f and len(out) < 4000:
+            d = None
+            if _isptr(f):
+                for size in (0x90, 0x80, 0x78, 0x70, 0x60):
+                    d = p.read(f, size)
+                    if d:
+                        d += b"\0" * (0x90 - size)
+                        break
+            if not d:
+                raise _ReadFail("property list unreadable")
+            nid, num = struct.unpack_from("<II", d, r.o_fname)
+            out.append((self._name(nid, num), d, f))
+            f, = struct.unpack_from("<Q", d, r.o_fnext)
+        return out
+
+    def _typed(self, d, addr, fields):
+        """How to read the value of FProperty `d` (at `addr`): (kind, element size, sub layout) or
+        None for a type this reader does not need. kinds: i f d o (scalars), ai af ad ao (TArray
+        of them), as (TArray of structs: sub = {field: (offset, kind)} of the wanted `fields`)."""
+        r, p = self.r, self.r.p
+        t = self._ptype(d)
+        size, = struct.unpack_from("<i", d, r.o_psize)
+        k = {"IntProperty": "i", "FloatProperty": "f", "DoubleProperty": "d",
+             "ObjectProperty": "o", "ClassProperty": "o"}.get(t)
+        if k:
+            return (k, size, None) if size == struct.calcsize("<" + k.replace("o", "Q")) else None
+        if t != "ArrayProperty":
+            return None
+
+        def owned(q):                   # the Inner property is the linked FField owned by this one
+            dd = p.read(q, 0x28)
+            return bool(dd) and any(v & ~1 == addr for v in struct.unpack_from("<4Q", dd, 8))
+        inner = r._linked(d, owned)
+        di = None
+        for size in (0x90, 0x80, 0x78) if inner else ():
+            di = p.read(inner, size)
+            if di:
+                di += b"\0" * (0x90 - size)
+                break
+        if not di:
+            raise _ReadFail("array element property not found")
+        isz, = struct.unpack_from("<i", di, r.o_psize)
+        if self._ptype(di) != "StructProperty":
+            sub = self._typed(di, inner, fields)
+            return ("a" + sub[0], isz, None) if sub and sub[0] in "ifdo" else None
+        ust = r._linked(di, self._is_ustruct)
+        if not ust or not 0 < isz <= 0x1000:
+            raise _ReadFail("array element struct not found")
+        lay = {}
+        for n, fd, fa in self._pfields(ust):
+            n = _GUID.sub("", n.strip())
+            if n in fields:
+                sub = self._typed(fd, fa, ())
+                if sub and sub[0] in ("i", "o", "ai"):
+                    lay[n] = (struct.unpack_from("<i", fd, r.o_poff)[0], sub[0])
+        return ("as", isz, lay)
+
+    def _bprop(self, cls, name, fields=("CoreInfo", "Quantity", "UnitQuantities")):
+        """Read layout of property `name` of a bench class (None: no such property) - cached."""
+        key = (cls, name)
+        if key not in self._bl:
+            m = self._bf.get(cls)
+            if m is None:
+                m, r = {}, self.r
+                for c in self._supers(cls):
+                    for n, d, a in self._pfields(c):
+                        m.setdefault(_GUID.sub("", n.strip()), (struct.unpack_from("<i", d, r.o_poff)[0], d, a))
+                self._bf[cls] = m
+            f, lay = m.get(name), None
+            if f is not None:
+                t = self._typed(f[1], f[2], fields)
+                if t is not None and 0 <= f[0] < 0x10000:
+                    lay = (f[0],) + t
+            self._bl[key] = lay
+        return self._bl[key]
+
+    def _bval(self, a, cls, name, fields=("CoreInfo", "Quantity", "UnitQuantities")):
+        """Value of a bench property: None when the class has none / it is of another type, a number,
+        a tuple of numbers / object pointers, or a list of {field: value} for struct arrays.
+        A failed or torn read raises _ReadFail (never "empty" by mistake)."""
+        lay = self._bprop(cls, name, fields)
+        if lay is None:
+            return None
+        off, kind, isz, sub = lay
+        p = self.r.p
+        if len(kind) == 1:
+            d = p.read(a + off, isz)
+            if not d:
+                raise _ReadFail("bench value unreadable")
+            return struct.unpack("<" + kind.replace("o", "Q"), d)[0]
+        d = p.read(a + off, 16)
+        if not d:
+            raise _ReadFail("bench array unreadable")
+        if kind != "as":
+            return self._tarr(d, 0, "<" + kind[1].replace("o", "Q"))
+        ptr, num, mx = struct.unpack("<Qii", d)
+        if num == 0 and 0 <= mx <= 4096:
+            return []
+        if not (0 < num <= mx <= 4096 and _isptr(ptr)):
+            raise _ReadFail("bench array header torn")
+        blob = p.read(ptr, num * isz)
+        if not blob:
+            raise _ReadFail("bench array data unreadable")
+        out = []
+        for i in range(num):
+            row = {}
+            for fname, (fo, fk) in sub.items():
+                if fk == "ai":
+                    row[fname] = self._tarr(blob, i * isz + fo, "<i")
+                else:
+                    row[fname] = struct.unpack_from("<Q" if fk == "o" else "<i", blob, i * isz + fo)[0]
+            out.append(row)
+        return out
+
+    def _is_item_asset(self, q):
+        """q is a live data asset (an item). The oven's water pitcher 'item' is a class: False.
+        A pointer whose object cannot be read is a failed read, not "no item": that entry of the
+        bench would silently drop out of the count (raises _ReadFail, the pass is repeated)."""
+        if not _isptr(q):
+            return False
+        h = self.r._header(q)
+        if not h:
+            raise _ReadFail("bench item asset unreadable")
+        if not _isptr(h[3]):
+            return False
+        return "DataAsset" in self._names(h[3])
+
+    def _oven_groups(self):
+        """Item of each oven package group (FDOvenConfig.PackageGroups[].Item): the oven's
+        PackageCounts are indexed by it."""
+        if self._ogroups is None:
+            out = None
+            for a, (idx, cls, kind) in list(self.benches.items()):
+                if kind != "ovencfg" or self._slot_of(idx) != a:
+                    continue
+                v = self._bval(a, cls, "PackageGroups", ("Item",))
+                if v:
+                    out = [g.get("Item", 0) for g in v]
+                    break
+            if out is None:
+                raise _ReadFail("oven package groups not found")
+            self._ogroups = out
+        return self._ogroups
+
+    def _bench_stock(self, me_loc, now):
+        """What production benches hold in their OWN data -> (over, extra).
+        over  {item actor: amount}: containers slotted into a bench - the bench's number wins over
+              the actor's Quantity (seen: a sugar sack on the jam bench kept Quantity 12 while the
+              bench had 10.0 left of it)
+        extra [(item asset | "#Counter", amount, far, actor or 0)]: stock that exists only as a bench
+              counter / array: oven firewood and packs, mill sacks, fry packs, jam bench jars,
+              bottles and firewood, raw produce + trays + wrap in a wash-and-package bench, bottles
+              in the olive press (BoxStorage; the tomato works has the same array)."""
+        r, p, o = self.r, self.r.p, self.o
+        db, dm = o["destroying"]
+        over, extra = {}, []
+        for a, (idx, cls, kind) in list(self.benches.items()):
+            if self._slot_of(idx) != a:
+                del self.benches[a]                 # its object-table slot moved on: gone
+                continue
+            h = r._header(a)
+            if not h:
+                raise _ReadFail("bench object unreadable")
+            if h[2] != idx or h[3] != cls:          # another object lives there now: classify afresh
+                del self.benches[a]
+                self._track(a, idx, now)
+                raise _ReadFail("bench object changed")
+            if kind == "ovencfg" or h[1] & (RF_DEAD | RF_SKIP):
+                continue
+            owner = a
+            if kind == "benchcomp":
+                owner = h[6]
+                oh = r._header(owner) if _isptr(owner) else None
+                if not oh:
+                    raise _ReadFail("bench owner unreadable")
+                if oh[1] & (RF_DEAD | RF_SKIP) or "Actor" not in self._names(oh[3]):
+                    continue
+            d = p.read(owner + db, 1)
+            if not d:
+                raise _ReadFail("bench actor unreadable")
+            if d[0] & dm:
+                continue
+            loc = self._loc(owner)
+            if loc is None:
+                continue
+            far = bool(me_loc and math.dist(loc, me_loc) > NET_CULL_CM)
+            pairs = []                              # (item asset, amount, slotted actor or 0)
+
+            def at(seq, i):
+                return seq[i] if i < len(seq) else 0
+            if kind == "benchcomp":
+                types, amts = self._bval(a, cls, "StockItemTypes"), self._bval(a, cls, "StockAmounts")
+                items = self._bval(a, cls, "StockItems")
+                if types is not None and amts is not None:      # oven, fry station
+                    for i, t in enumerate(types):
+                        pairs.append((t, at(amts, i), at(items or (), i)))
+                else:                                           # grain mill
+                    counts = self._bval(a, cls, "StockCounts")
+                    if items is not None and counts is not None:
+                        for i, t in enumerate(items):
+                            pairs.append((t, at(counts, i), 0))
+                ai, tenths = self._bval(a, cls, "AdditiveItems"), self._bval(a, cls, "AdditiveTenths")
+                if ai is not None and tenths is not None:       # jam & juice: additives (containers)
+                    acts = self._bval(a, cls, "AdditiveActors") or ()
+                    for i, t in enumerate(ai):
+                        pairs.append((t, at(tenths, i) / 10.0, at(acts, i)))
+                pi, tenths = self._bval(a, cls, "PackageItems"), self._bval(a, cls, "PackageTenths")
+                if pi is not None and tenths is not None:       # jam & juice: jars, bottles, firewood
+                    for i, t in enumerate(pi):
+                        pairs.append((t, at(tenths, i) / 10.0, 0))
+                pc = self._bval(a, cls, "PackageCounts")
+                if pc and any(c > 0 for c in pc):               # oven: packs per package group
+                    groups = self._oven_groups()
+                    for i, c in enumerate(pc):
+                        pairs.append((at(groups, i), c, 0))
+            else:
+                for name in ("CrateItemInfoArray", "BoxStorage"):   # wash & package / press, tomato
+                    for row in self._bval(a, cls, name) or ():
+                        uq = [v for v in row.get("UnitQuantities") or () if v > 0]
+                        pairs.append((row.get("CoreInfo", 0), sum(uq) if uq else row.get("Quantity", 0), 0))
+                for name in ("PackageTrayCount", "PlasticWrapCount"):
+                    v = self._bval(a, cls, name)
+                    if isinstance(v, int) and 0 < v <= 1000000:
+                        extra.append(("#" + name, float(v), far, 0))
+            for t, amt, act in pairs:
+                if not t or not isinstance(amt, (int, float)) or not math.isfinite(amt) \
+                        or not 0 < amt <= 1000000:
+                    continue
+                if not self._is_item_asset(t):
+                    continue
+                if act:
+                    over[act] = float(amt)
+                extra.append((t, float(amt), far, act))
+        return over, extra
+
+    def _cores(self, entries, me_loc, now):
+        """{item asset path | "#Counter": record in CORE_KEYS order} of this pass: every unit
+        read_stock() counted (same exclusions, same 150 m rule) in the item's own Quantity unit,
+        plus the stock of the benches."""
+        p = self.r.p
+        over, extra = self._bench_stock(me_loc, now)
+        res, seen = {}, set()
+        for a, cls, core, amount, n, partial, part, far, kind in entries:
+            e = res.get(core)
+            if e is None:
+                e = res[core] = [0.0, 0, 0, 0.0, 0.0, 0.0, 0, 0]
+            if kind == "item":
+                seen.add(a)
+                if a in over:
+                    amount = over[a]
+            if part == "unplaced":
+                e[5] += amount
+            elif far:
+                e[4] += amount
+            else:
+                e[0] += amount
+                e[1] += n
+                e[2] += partial
+                if part == "in_machines":
+                    e[3] += amount
+                if kind == "item":      # a roll of wrap: Quantity 1, the uses left are a property
+                    f = self._bprop(cls, "RemainingUses")
+                    if f is not None and f[1] == "i":
+                        d = p.read(a + f[0], 4)
+                        if not d:
+                            raise _ReadFail("uses unreadable")
+                        v, = struct.unpack("<i", d)
+                        if not 0 <= v <= 1000000:
+                            raise _ReadFail("uses torn")
+                        e[6] += v
+                        e[7] += n
+        for key, amount, far, act in extra:
+            if act and act in seen:
+                continue                # counted above with the bench's amount
+            e = res.get(key)
+            if e is None:
+                e = res[key] = [0.0, 0, 0, 0.0, 0.0, 0.0, 0, 0]
+            if far:
+                e[4] += amount
+            else:
+                e[0] += amount
+                e[3] += amount
+        out = {}
+        for key, e in res.items():
+            if not isinstance(key, str):
+                path = self._cpaths.get(key)
+                if path is None:
+                    path = self._opath(key)
+                    if not path.startswith("/"):
+                        raise _ReadFail("asset path unreadable")
+                    self._cpaths[key] = path
+                key = path
+            rec = tuple(int(v) if i in (1, 2, 6, 7) else round(float(v), 4) for i, v in enumerate(e))
+            old = out.get(key)
+            out[key] = rec if old is None else tuple(x + y for x, y in zip(old, rec))
+        return out
 
     def read(self):
         """Two attempts at a clean pass, then debounce. See read_stock()."""
@@ -1018,6 +1392,8 @@ class _Stock:
                 break
         now = time.time()
         self.diag["passes"] = self.diag.get("passes", 0) + 1
+        craw = st.pop("cores", None) if st else None
+        self.c_complete = False
         if last is not None or st["failed"]:
             if r.p is None or not r.p.alive():
                 raise ProcessLookupError(lr.EXE + " is not running")
@@ -1032,6 +1408,7 @@ class _Stock:
             # first pass, or the published numbers are too old to debounce against: take this pass
             self.pub, self.cand, self.started = dict(raw), {}, True
             self.pub_local, self.local_cand = local, None
+            self.c_started = False      # the per-asset numbers follow the same rule (below)
         elif local != self.pub_local:
             # this pass was counted with / without the 150 m filter, the published numbers the other
             # way: never mix them. Once the new state has lasted, replace everything at once.
@@ -1040,9 +1417,21 @@ class _Stock:
             if c[1] >= 2 and now - c[0] >= DEBOUNCE_SECONDS:
                 self.pub, self.cand = dict(raw), {}
                 self.pub_local, self.local_cand = local, None
+                self.c_started = False
+            elif craw is not None:
+                craw, self.c_complete, self.c_last = None, True, now    # other 150 m mode: keep the old ones
         else:
             self.local_cand = None
             _debounce(self.pub, self.cand, raw, now)
+        if craw is not None:
+            # per item asset: the same debounce as have_total, keyed on the amount; taken as they
+            # are when nothing (recent) is published. A pass without them (bench data unreadable)
+            # leaves the published ones in place, flagged incomplete, for HOLD_SECONDS.
+            if not self.c_started or now - self.c_last > HOLD_SECONDS:
+                self.cpub, self.ccand, self.c_started = dict(craw), {}, True
+            else:
+                _debounce(self.cpub, self.ccand, craw, now, zero=_CZERO)
+            self.c_complete, self.c_last = True, now
         self.last_complete = now
         self.diag["last"] = st
         self.diag["raw"] = {k: v[0] for k, v in raw.items()}
@@ -1058,6 +1447,17 @@ class _Stock:
             e = items[path] = dict(zip(KEYS, self.pub.get(path, _ZERO)))
             e["settling"] = 1 if path in self.cand else 0
         return {"complete": complete, "local_player_known": self.pub_local, "items": items}
+
+    def core_result(self):
+        now = time.time()
+        if not self.c_started or now - self.c_last > HOLD_SECONDS or now - self.last_complete > HOLD_SECONDS:
+            raise StockError("no per-item stock right now (%s)" % (
+                self.diag.get("cores_error") or "not counted yet"))
+        items = {}
+        for path in sorted(set(self.cpub) | set(self.ccand)):
+            e = items[path] = dict(zip(CORE_KEYS, self.cpub.get(path, _CZERO)))
+            e["settling"] = 1 if path in self.ccand else 0
+        return {"complete": bool(self.c_complete), "local_player_known": self.pub_local, "items": items}
 
 
 # ---------------------------------------------------------------------------------- public API
@@ -1105,6 +1505,46 @@ def read_stock(reader=None):
             return _state(reader).read()
         except lr.OrderBoardNotFound as e:
             raise StockError("no order board (main menu / loading): %s" % e)
+
+
+def enable_core_stock(on=True):
+    """Make every following read_stock() pass also count the stock per item asset (about 3 ms more
+    per pass; nothing else changes). read_core_stock() does this by itself."""
+    _core_enabled[0] = bool(on)
+
+
+def read_core_stock(reader=None):
+    """The stock of the LAST read_stock(reader) pass per ITEM asset, in the unit recipes use. No
+    memory is read here: call it right after read_stock() (same thread).
+
+        {"complete": bool,            False: the last pass could not read these numbers (bench data
+                                      changing / unreadable); "items" are the last published ones
+         "local_player_known": bool,  as in read_stock()
+         "items": {item_asset_path | "#PackageTrayCount" | "#PlasticWrapCount":
+                   {"amount": number,   sum of F_ItemInfo.Quantity of everything read_stock() counts
+                                        into have_total (uses left in containers, single pieces of
+                                        everything else) + what benches hold in their own arrays
+                    "units": int, "partial": int,   order units / partly used ones among them
+                    "in_benches": number,           the part of "amount" that is in / on benches
+                    "far": number, "unplaced": number,   NOT in amount (beyond 150 m / no position)
+                    "uses": int, "uses_units": int, actors with a RemainingUses property (a roll of
+                                        wrap: Quantity 1): the uses left on "uses_units" of them
+                    "settling": 0 | 1}}}
+
+    item_asset_path is the item's own data asset (ItemInfo.CoreInfo), not the vendor asset orders
+    use. "#..." entries are bench counters without an item reference (trays and wrap loaded into a
+    wash-and-package bench). "amount" is debounced exactly like have_total (settling = 1 while a
+    change is pending), so it does not dip while items are moved between crates.
+    The first call switches the counting on and raises StockError until the next read_stock().
+    Raises StockError when there are no trustworthy numbers (never counted, bench data unreadable
+    for more than a few seconds)."""
+    with _lock:
+        if not _core_enabled[0]:
+            _core_enabled[0] = True
+        sc = getattr(reader if reader is not None else lr._reader, "_stock", None)
+        if sc is None:
+            raise StockError("no stock pass yet")
+        return sc.core_result()
 
 
 def info(reader=None):

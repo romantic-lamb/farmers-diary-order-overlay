@@ -14,6 +14,9 @@ stock_reader.py 가 같은 폴더에 있으면 "보유 / 필요" 로, 농장에 
 시작하지 못하면 이유를 overlay_error.log 에 적고 알림 창으로 알려 줍니다.
 
     창 끌기            : 마우스 왼쪽 버튼으로 아무 곳이나 잡고 이동 (위치는 overlay_pos.json 에 기억)
+    ▸ 가 붙은 줄 클릭  : 가공품에 필요한 작물(팩 단위, 밀가루만 밀 낱개)과 보유량을 펼치기 / 접기
+                         (recipe_reader.py 가 같은 폴더에 있을 때. 펼쳐 둔 물건도 overlay_pos.json 에 기억)
+                         잼 · 밀가루 · 시럽처럼 만들어 쓰는 재료가 모자라면 그 재료를 만들 작물까지 함께 보여 준다.
     [상세] / [간단]    : 주문별 내역 보기 전환 (단축키 Ctrl+Alt+O)
     마우스 휠          : 내용이 화면보다 길 때 스크롤
     [x] 또는 우클릭    : 종료
@@ -21,7 +24,9 @@ stock_reader.py 가 같은 폴더에 있으면 "보유 / 필요" 로, 농장에 
     python overlay.py             실행
     python overlay.py --selftest  창을 화면에 띄우지 않고 한 번 갱신한 뒤, 표시 내용을 글자로 출력하고 종료
                                   (화면에 표시되지 않는 별도 데스크톱에서 실행: 게임의 포커스를 건드리지 않음)
+                                  --expand=N | all : 재료 보기 시험에서 펼칠 가공품 줄 수 (기본 2)
 """
+import copy
 import ctypes
 import json
 import os
@@ -77,6 +82,7 @@ try:
         raise RuntimeError("Python 3.8 이상이 필요합니다 (지금: %s)" % sys.version.split()[0])
     _hint = "Python 에 tkinter 가 없습니다. python.org 의 설치 파일로 Python 을 다시 설치해 주세요."
     import tkinter as tk  # noqa: E402
+    import tkinter.font as tkfont  # noqa: E402
     _hint = "live_reader.py 를 불러오지 못했습니다. 압축을 모두 풀고, overlay.py 와 같은 폴더에 있는지 확인해 주세요."
     import live_reader  # noqa: E402  (게임 메모리 읽기 - 이 파일 하나만 있으면 된다)
 except Exception:
@@ -93,6 +99,18 @@ except Exception:
     stock_reader = None
     log_error("stock_reader.py 를 불러오지 못했습니다 (필요 수량만 표시)")
 
+try:  # 재료 보기도 선택 사항: recipe_reader.py 가 없거나 불러오지 못하면 예전과 똑같이 동작한다 (▸ 표시 없음)
+    import recipe_reader  # noqa: E402
+    if stock_reader is None or not hasattr(stock_reader, "read_core_stock"):
+        recipe_reader = None
+    else:
+        stock_reader.enable_core_stock()  # 보유 수량을 읽을 때 재료 단위(g/ml/개) 수량도 같이 센다
+except ImportError:
+    recipe_reader = None
+except Exception:
+    recipe_reader = None
+    log_error("recipe_reader.py 를 불러오지 못했습니다 (재료 보기 없음)")
+
 POS_FILE = os.path.join(HERE, "overlay_pos.json")
 POLL_SECONDS = 1.5
 STOCK_SECONDS = 2.0   # 보유 수량은 이보다 자주 읽지 않는다 (같은 백그라운드 스레드에서)
@@ -105,6 +123,10 @@ MARGIN = 8           # 화면(작업 영역) 가장자리와의 최소 간격
 FONT = "Malgun Gothic"
 BG, FG, DIM, ACCENT = "#15171c", "#f2f2f2", "#8c93a0", "#ffd166"
 GREEN, AMBER, RED = "#6fdc8c", "#ffb454", "#ff6b6b"
+SHORT = "#ff8f70"     # 재료 부족 줄 (부드러운 주황빛 빨강)
+CLICK_PX = 4          # 누른 자리에서 이만큼 움직이기 전에 떼면 "클릭", 그 이상이면 창 끌기
+RECIPE_RETRY_MAX = 60.0  # 레시피 읽기가 계속 실패할 때 다시 시도하는 간격의 상한
+NEED_HOLD_MAX = 6.0   # 필요 수량이 바뀐 뒤 보유 수량이 따라올 때까지, 재료 계산을 예전 필요 수량으로 붙잡아 두는 최대 시간
 
 
 # ---------------------------------------------------------------- 데이터 (백그라운드 스레드)
@@ -134,7 +156,7 @@ def fetch(progress=None):
 
 
 # t: 마지막으로 "완전히" 읽은 시각(표시 중인 숫자의 나이), res: 마지막 결과, err: 마지막 시도가 실패했으면 그 이유
-_stock = {"tried": 0.0, "t": 0.0, "res": None, "err": None, "fails": 0}
+_stock = {"tried": 0.0, "t": 0.0, "res": None, "err": None, "fails": 0, "cores": None}
 _need = {"prev": None, "changed": {}}  # changed: 물건 -> 필요 수량이 마지막으로 바뀐 시각 (보유 수량으로 확인되면 지운다)
 
 
@@ -168,7 +190,7 @@ def fetch_stock():
     except Exception as e:  # StockError, ProcessLookupError, 예상 못 한 오류
         _stock.update(err=str(e)[:80] or type(e).__name__, fails=_stock["fails"] + 1)
         return True
-    _stock.update(res=res, err=None, fails=0)
+    _stock.update(res=res, err=None, fails=0, cores=fetch_cores())
     try:
         if res.get("complete") is not False:  # 불완전한 결과의 숫자는 직전 값이다: 나이를 갱신하지 않는다
             _stock["t"] = time.time()
@@ -180,6 +202,117 @@ def fetch_stock():
     except Exception:  # 이상한 모양의 결과: 그대로 넘기면 apply_stock 이 "읽기 불가" 로 처리한다
         _stock["t"] = time.time()
     return True
+
+
+def fetch_cores():
+    """방금 읽은 보유 수량과 "같은 읽기" 에서 센 재료 단위 수량 (메모리를 다시 읽지 않는다). 없으면 None."""
+    if recipe_reader is None:
+        return None
+    try:
+        return stock_reader.read_core_stock(live_reader._reader)
+    except Exception:  # StockError(작업대 값을 읽지 못함 등): 재료 줄은 필요량만 보여 준다
+        return None
+
+
+# res: read_recipes() 결과(게임 세계마다 한 번 읽음), farm: 목장 레벨/해금된 작업대, next: 다음 시도 시각
+_recipes = {"res": None, "farm": None, "next": 0.0, "fails": 0}
+
+
+def fetch_recipes():
+    """레시피 읽기. 반드시 백그라운드 스레드에서만 부른다: 세계마다 첫 호출은 1초쯤 걸리고, 그다음은
+    recipe_reader 가 기억해 둔 것을 바로 돌려준다(목장 레벨만 매번 새로 읽음, 1ms 미만).
+    실패해도 예외를 내지 않는다(그동안은 ▸ 표시 없이 예전과 똑같이 보인다). 달라진 것이 있으면 True."""
+    if recipe_reader is None or time.time() < _recipes["next"]:
+        return False
+    old = (_recipes["res"], _recipes["farm"])
+    try:
+        res = recipe_reader.read_recipes(live_reader._reader)
+        farm = recipe_reader.read_farm_state(live_reader._reader)
+        if not isinstance(res, dict):
+            raise TypeError("read_recipes() -> %s" % type(res).__name__)
+        _recipes.update(res=res, farm=farm, fails=0, next=0.0)
+    except Exception:
+        if not _recipes["fails"]:
+            log_error("레시피 읽기 실패 (재료 보기 없이 계속)")
+        _recipes.update(res=None, farm=None, fails=_recipes["fails"] + 1,
+                        next=time.time() + min(RECIPE_RETRY_MAX, 5.0 * 2 ** min(_recipes["fails"], 4)))
+    return old[0] is not _recipes["res"] or old[1] != _recipes["farm"]
+
+
+# seen: 물건 -> (필요, 보유, 보유가 마지막으로 줄어든 양, 그 시각) 마지막으로 서로 맞는다고 본 값
+# since: 지금 붙잡고 있는 물건 -> 붙잡기 시작한 시각,  gone: 주문에서 방금 사라진 물건 -> (필요, 보유, 사라진 시각)
+_hold = {"seen": {}, "since": {}, "gone": {}}
+
+
+def need_hold(orders, stock):
+    """납품 직후의 어긋남을 메운다 -> {물건: 재료 계산에 쓸 필요 수량}.
+    납품하면 필요 수량은 바로 줄지만 보유 수량은 1~4초 늦게 따라온다(흔들림 방지). 그 사이에 "새 필요 - 예전 보유" 로
+    계산하면 모자란 개수가 잠깐 0 이 되어, 펼친 재료 줄이 "1회 제작 기준" 으로 바뀌었다가 되돌아온다.
+    그래서 필요 수량이 방금 줄었고 보유 수량이 아직 그대로인 물건은 (최대 NEED_HOLD_MAX 초) 예전 필요 수량으로 계산한다.
+    필요 수량이 늘어난 것(새 주문 수락)은 납품이 아니므로 바로 반영한다.
+    보유 수량이 같은 만큼 먼저 줄어 있었다면(이미 반영됨) 붙잡지 않는다. 화면의 보유 / 필요 숫자는 건드리지 않는다."""
+    items = stock.get("items") or {}
+    changed = stock.get("need_changed") or ()
+    now, cur, hold = time.time(), {}, {}
+    for o in orders:
+        for it in o["items"]:
+            key = it.get("path") or it["en"]
+            cur[key] = cur.get(key, 0) + it["qty"]
+    seen, since, gone = _hold["seen"], _hold["since"], _hold["gone"]
+
+    def have(key):
+        return int((items.get(key) or {}).get("have_total", 0))
+
+    for key in [k for k in seen if k not in cur]:  # 전부 납품해서 주문에서 사라진 물건: 다른 물건의 재료일 수 있다
+        n, h = seen.pop(key)[:2]
+        since.pop(key, None)
+        gone[key] = (n, h, now)
+    for key, (n, h, t) in list(gone.items()):
+        if key in cur or have(key) != h or now - t > NEED_HOLD_MAX:
+            del gone[key]
+        else:
+            hold[key] = n
+    for key, n in cur.items():
+        h, old = have(key), seen.get(key)
+        if old is not None and key in changed and n < old[0] and h == old[1] \
+                and not (old[2] == old[0] - n and now - old[3] <= NEED_HOLD_MAX) \
+                and now - since.setdefault(key, now) <= NEED_HOLD_MAX:
+            hold[key] = old[0]
+            continue
+        since.pop(key, None)
+        drop, when = (old[2], old[3]) if old is not None else (0, 0.0)
+        if old is not None and h != old[1]:
+            drop, when = old[1] - h, now
+        seen[key] = (n, h, drop, when)
+    return hold
+
+
+def recipe_view(orders, stock):
+    """모델에 넣을 재료 정보: None(기능 없음/아직 못 읽음) | recipe_reader.plan() 결과. 계산만 한다(메모리 읽기 없음).
+    stock 은 화면의 보유 / 필요 숫자와 같은 stock_view() 결과여야 한다(부족한 개수를 같은 숫자로 계산하도록)."""
+    if recipe_reader is None or _recipes["res"] is None or not orders:
+        return None
+    try:
+        ok = isinstance(stock, dict) and "error" not in stock
+        hold = None
+        if ok:
+            try:
+                hold = need_hold(orders, stock)
+            except Exception:  # 붙잡기 계산이 잘못돼도 재료 보기 자체는 계속한다
+                _hold.update(seen={}, since={}, gone={})
+        return recipe_reader.plan(orders, stock if ok else None, _stock["cores"] if ok else None,
+                                  _recipes["res"], _recipes["farm"], hold)
+    except Exception:
+        if not _recipes.get("plan_failed"):
+            _recipes["plan_failed"] = True
+            log_error("재료 계산 실패 (재료 보기 없이 계속)")
+        return None
+
+
+def with_views(data):
+    """주문 읽기 결과에 지금의 보유 수량 / 재료 정보를 붙인다 (화면으로 보낼 한 묶음)."""
+    sv = stock_view()
+    return dict(data, stock=sv, recipes=recipe_view(data["orders"], sv))
 
 
 def stock_due_in():
@@ -264,13 +397,61 @@ def apply_stock(totals, stock):
     return "", legend, True
 
 
+def _block_lines(b):
+    """recipe_reader.plan() 의 한 물건 -> 펼쳤을 때 그릴 줄들. 모양이 이상하면 예외(= 재료 보기 전체를 끈다).
+    줄은 작물(팩)만이다. note: 그 작물이 중간 재료를 만드는 데만 쓰일 때의 흐린 꼬리말 "(사과잼용)".
+    tail: 꼬리말이 있는 줄의 상태 글자("부족" ...) - 꼬리말 뒤에 그린다. 꼬리말이 없으면 상태는 이름에 붙어 있다."""
+    if not isinstance(b["caption"], str) or not isinstance(b["lines"], list):
+        raise TypeError("recipe block")
+    out = [{"kind": "cap", "text": b["caption"]}]
+    for note in b.get("notes") or ():
+        if not isinstance(note, str):
+            raise TypeError("recipe note")
+        out.append({"kind": "cap", "text": note})
+    for ln in b["lines"]:
+        have, req, name, suffix = ln.get("have_text"), ln["required_text"], ln["name"], ln.get("suffix") or ""
+        note = ln.get("note") or ""
+        if not isinstance(req, str) or not isinstance(name, str) or not isinstance(suffix, str) \
+                or not (have is None or isinstance(have, str)) or not isinstance(note, str):
+            raise TypeError("recipe line")
+        status = ln.get("status")
+        out.append({"kind": "ing", "have": have or "", "req": req,
+                    "name": name if note else (name + " " + suffix).strip(), "note": note,
+                    "tail": suffix if note else "",
+                    "status": status if status in ("short", "shared") else None})
+    empty = b.get("empty")
+    if empty is not None and not b["lines"]:  # 모자라긴 하지만 지금 필요한 작물은 없음 (중간 재료가 충분)
+        if not isinstance(empty, str):
+            raise TypeError("recipe empty note")
+        out.append({"kind": "cap", "text": empty})
+    return out
+
+
+def apply_recipes(totals, recipes, expanded):
+    """레시피가 있는 물건의 합계 행에 표시를 붙인다: recipe=True (▸ 를 그린다), 펼쳐 둔 물건에는 ing=재료 줄들.
+    recipes 가 없거나 이상하면 행을 건드리지 않는다(예전과 똑같은 화면)."""
+    if recipes is None:
+        return
+    blocks = recipes["items"]
+    marks = []
+    for t in totals:
+        b = blocks.get(t["key"])
+        if b is not None:  # 접혀 있는 것도 미리 만들어 본다: 펼치는 순간에 깨지는 일이 없게
+            lines = _block_lines(b)
+            marks.append((t, lines if t["key"] in expanded else None))
+    for t, lines in marks:  # 모든 행이 문제없이 만들어진 뒤에만 반영
+        t["recipe"] = True
+        if lines is not None:
+            t["ing"] = lines
+
+
 def item_label(it):
     """게임이 표시하는 이름(live_reader 가 게임에서 읽은 것). 없으면 영어 내부 이름 그대로."""
     return (it.get("name") or "").strip() or it["en"]
 
 
-def build_model(data):
-    """화면에 그릴 내용 (글자만). 같은 모델이면 다시 그리지 않는다."""
+def build_model(data, expanded=()):
+    """화면에 그릴 내용 (글자만). 같은 모델이면 다시 그리지 않는다. expanded: 재료를 펼쳐 둔 물건(에셋 경로)들."""
     orders = data["orders"]
     totals = {}
     for o in orders:
@@ -287,6 +468,12 @@ def build_model(data):
             for k in ("have", "have_text", "where", "enough"):
                 t.pop(k, None)
         stock_hint, legend, has_stock = STOCK_FAIL_HINT, [], False
+    try:  # 재료 보기 때문에 주문 합계나 보유 / 필요 숫자가 깨지는 일은 없어야 한다
+        apply_recipes(totals, data.get("recipes") if orders else None, expanded)
+    except Exception:
+        for t in totals:
+            t.pop("recipe", None)
+            t.pop("ing", None)
     note = data.get("note", "")
     if data["source"] == "live":
         status, color = "● 실시간 (LIVE)", GREEN
@@ -315,6 +502,29 @@ def build_model(data):
             "stock_hint": stock_hint, "legend": legend, "have_note": HAVE_NOTE if has_stock else ""}
 
 
+def row_name(t):
+    """합계 행의 이름. 레시피가 있는 물건은 끝에 ▸ (접힘) / ▾ (펼침)."""
+    if not t.get("recipe"):
+        return t["name"]
+    return t["name"] + (" ▾" if "ing" in t else " ▸")
+
+
+def ing_text(lines):
+    """펼친 작물 줄들을 글자로 (--selftest 출력용): 보유 / 필요  이름 (꼬리말)."""
+    wide = max([len(ln["have"]) for ln in lines if ln["kind"] == "ing"] or [0])
+    out = []
+    for ln in lines:
+        if ln["kind"] == "cap":
+            out.append("          %s" % ln["text"])
+            continue
+        name = " ".join(x for x in (ln["name"], ln.get("note", ""), ln.get("tail", "")) if x)
+        if ln["have"]:
+            out.append("            %*s / %s  %s" % (wide, ln["have"], ln["req"], name))
+        else:
+            out.append("            %s%s  %s" % (" " * (wide + 3 if wide else 0), ln["req"], name))
+    return out
+
+
 def model_text(model, detail):
     lines = ["%s  (%s)" % (model["title"], model["count"]), model["status"]]
     if model["note"]:
@@ -326,12 +536,14 @@ def model_text(model, detail):
     for t in model["totals"]:
         many = "  (주문 %d건)" % t["orders"] if t["orders"] > 1 else ""
         if "have_text" in t:  # 보유 / 필요  이름
-            lines.append("%4s / %d  %s%s%s" % (t["have_text"], t["qty"], t["name"], many,
+            lines.append("%4s / %d  %s%s%s" % (t["have_text"], t["qty"], row_name(t), many,
                                                "  [충분]" if t["enough"] else ""))
             if detail and t["where"]:
                 lines.append("        %s" % t["where"])
         else:
-            lines.append("%4d  %s%s" % (t["qty"], t["name"], many))
+            lines.append("%4d  %s%s" % (t["qty"], row_name(t), many))
+        if "ing" in t:
+            lines += ing_text(t["ing"])
     lines += model["legend"]
     if detail and model["have_note"]:
         lines.append(model["have_note"])
@@ -359,15 +571,20 @@ class Poller(threading.Thread):
                 except BaseException as e:  # 절대 스레드가 죽지 않게
                     data = {"source": "none", "state": "error", "orders": [], "note": "오류: %s" % str(e)[:60]}
                 # 주문 목록을 먼저 내보낸다: 보유 수량 읽기가 느리거나(첫 호출 ~1초) 실패해도 주문 표시는 늦어지지 않는다
-                self.out.put(("data", dict(data, stock=stock_view())))
+                self.out.put(("data", with_views(data)))
                 # 실시간이 안 될 때는 조금 천천히 다시 시도
                 next_orders = t + (POLL_SECONDS if data["source"] in ("live", "stale") else 3.0)
             live = data["source"] == "live"
             try:  # 보유 수량: 같은 스레드에서, 주문과 따로 STOCK_SECONDS 마다 (주문을 방금 실시간으로 읽었을 때만)
                 if live and fetch_stock():
-                    self.out.put(("data", dict(data, stock=stock_view())))
+                    self.out.put(("data", with_views(data)))
             except BaseException:
                 log_error("보유 수량 읽기 오류")
+            try:  # 레시피: 같은 스레드에서, 주문과 보유 수량을 먼저 내보낸 다음에 (세계마다 첫 읽기만 ~1초)
+                if live and fetch_recipes():
+                    self.out.put(("data", with_views(data)))
+            except BaseException:
+                log_error("레시피 읽기 오류")
             wait = next_orders - time.time()
             if live:
                 wait = min(wait, stock_due_in())
@@ -424,6 +641,16 @@ def _int(v, default):
         return default
 
 
+def _expanded_of(cfg):
+    """설정 파일의 "펼쳐 둔 물건" 목록: 글자열만, 중복 없이. 없거나 이상하면 빈 목록."""
+    out, v = [], cfg.get("expanded")
+    if isinstance(v, list):
+        for key in v[:200]:
+            if isinstance(key, str) and 0 < len(key) <= 300 and key not in out:
+                out.append(key)
+    return out
+
+
 def hotkey_thread(out):
     """Ctrl+Alt+O -> 상세/간단 전환. 게임에 입력을 보내지 않고, 등록 실패해도 무시한다."""
     if not _u32.RegisterHotKey(None, 1, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, ord("O")):
@@ -442,6 +669,12 @@ class Overlay:
         self.progress = "게임 찾는 중..."
         cfg = self._load_cfg()
         self.detail = bool(cfg.get("detail", False))
+        self.expanded = _expanded_of(cfg)  # 재료를 펼쳐 둔 물건(에셋 경로)들
+        self.can_save = not selftest       # 자가 시험은 설정 파일을 건드리지 않는다
+        self.data = None                   # 마지막으로 받은 읽기 결과: 줄을 펼치면 이것으로 바로 다시 그린다
+        self._sig, self._specs, self._widgets = None, [], []
+        self.stats = {"rebuilt": 0, "updated": 0, "changed": 0}  # 전부 새로 만듦 / 글자만 고침 / 달라진 것만 고침
+        self._press, self._moved = None, False
 
         self.root = root = tk.Tk()
         root.withdraw()
@@ -466,6 +699,7 @@ class Overlay:
         self.f_item = (FONT, 11)
         self.f_small = (FONT, 8)
         self.f_card = (FONT, 9, "bold")
+        self.fm_small = tkfont.Font(root=root, family=FONT, size=8)  # 재료 줄 폭 계산용
 
         head = tk.Frame(root, bg=BG)
         head.pack(fill="x", padx=10, pady=(8, 0))
@@ -525,11 +759,14 @@ class Overlay:
             return {}
 
     def _save_cfg(self):
-        if self.selftest:
+        if not self.can_save:
             return
+        cfg = {"x": self.x, "y": self.y, "detail": self.detail}
+        if self.expanded:
+            cfg["expanded"] = self.expanded[-100:]
         try:
             with open(POS_FILE, "w", encoding="utf-8") as f:
-                json.dump({"x": self.x, "y": self.y, "detail": self.detail}, f)
+                json.dump(cfg, f)
         except OSError:
             pass
 
@@ -589,13 +826,25 @@ class Overlay:
 
     def _drag_start(self, e):
         self._drag = (e.x_root - self.x, e.y_root - self.vy)
+        # 누른 자리와, 그 줄이 재료를 펼칠 수 있는 줄이면 그 물건: 거의 안 움직이고 떼면 "클릭"
+        self._press, self._moved = (e.x_root, e.y_root, getattr(e.widget, "_row_key", None)), False
 
     def _drag_move(self, e):
+        if not self._moved:
+            p = self._press
+            if p and abs(e.x_root - p[0]) < CLICK_PX and abs(e.y_root - p[1]) < CLICK_PX:
+                return  # 아직은 클릭일 수 있다: 창을 움직이지 않는다
+            self._moved = True
         self.x, self.y = e.x_root - self._drag[0], e.y_root - self._drag[1]
         self.vy = self.y
         self._place()
 
     def _drag_end(self, e):
+        p, self._press = self._press, None
+        if p and not self._moved and p[2] is not None \
+                and abs(e.x_root - p[0]) < CLICK_PX and abs(e.y_root - p[1]) < CLICK_PX:
+            self.toggle_row(p[2])  # 클릭: 재료 펼치기 / 접기 (창은 그 자리에 그대로)
+            return
         # 화면 밖에 놓아도 다시 잡을 수 있게, 놓은 곳과 가장 가까운 모니터 안으로 되돌린다
         self.x, self.y = self._clamp(self.x, self.y, max(WIDTH, self.root.winfo_width()))
         self.vy = self.y
@@ -679,6 +928,17 @@ class Overlay:
         self._save_cfg()
         self.render()
 
+    def toggle_row(self, key):
+        """물건 하나의 재료를 펼치거나 접는다. 마지막으로 받은 읽기 결과로 바로 다시 그린다(읽기를 기다리지 않음)."""
+        if key in self.expanded:
+            self.expanded.remove(key)
+        else:
+            self.expanded.append(key)
+        self._save_cfg()
+        if self.data is not None:
+            self.model = build_model(self.data, self.expanded)
+        self.render()
+
     def quit(self):
         if self.poller:
             self.poller.stop.set()
@@ -704,7 +964,8 @@ class Overlay:
             while True:
                 kind, val = self.q.get_nowait()
                 if kind == "data":
-                    model = build_model(val)
+                    self.data = val
+                    model = build_model(val, self.expanded)
                     if model != self.model:
                         self.model, changed = model, True
                 elif kind == "progress":
@@ -722,70 +983,235 @@ class Overlay:
     def render(self):
         m = self.model
         self.b_mode.config(text="간단" if self.detail else "상세")
-        for w in self.body.winfo_children():
-            w.destroy()
         if m is None:
+            self._build([])
             self.l_count.config(text="")
             self.l_status.config(text=self.progress, fg=DIM)
             self._fit()
             return
         self.l_count.config(text=m["count"])
         self.l_status.config(text=m["status"] + ("\n" + m["note"] if m["note"] else ""), fg=m["status_color"])
-        body = self.body
+        self._build(self._layout(m))
+        self._fit()
+
+    def _layout(self, m):
+        """모델 -> 그릴 위젯 목록 [(종류, 부모 번호(-1 = 본문), 배치 방법, 배치 옵션, 위젯 옵션, 펼칠 물건, 이름표)].
+        배치(종류/부모/배치 옵션)가 직전과 같으면 _build 가 글자와 색만 바꾼다. 배치가 달라졌으면 이름표가 같은 위젯은
+        그대로 두고(자리만 옮김) 새로 생긴 것만 만든다: 합계 행의 위젯은 물건마다 고유한 이름표를 가진다."""
+        out, count = [], {}
+
+        def add(kind, parent, how, where, key=None, uid=None, **cfg):
+            if uid is None:  # 이름표를 따로 주지 않은 것: 같은 부모 아래에서 몇 번째인지
+                n = count[parent] = count.get(parent, 0) + 1
+                uid = ("#", out[parent][6] if parent >= 0 else None, n)
+            out.append((kind, parent, how, where, cfg, key, uid))
+            return len(out) - 1
+
         if m["stock_hint"]:
-            tk.Label(body, text=m["stock_hint"], bg=BG, fg=DIM, font=self.f_small, anchor="w").pack(fill="x")
+            add("label", -1, "pack", {"fill": "x"}, uid="hint", text=m["stock_hint"], bg=BG, fg=DIM,
+                font=self.f_small, anchor="w")
         if not m["totals"] and not m["waiting"]:
-            tk.Label(body, text="수락한 주문이 없습니다.", bg=BG, fg=DIM, font=self.f_item, anchor="w").pack(fill="x")
-        grid = tk.Frame(body, bg=BG)
-        grid.pack(fill="x")
-        grid.columnconfigure(2, weight=1)
+            add("label", -1, "pack", {"fill": "x"}, uid="empty", text="수락한 주문이 없습니다.", bg=BG, fg=DIM,
+                font=self.f_item, anchor="w")
+        grid = add("grid", -1, "pack", {"fill": "x"}, uid="totals", bg=BG)
         r = 0
         for t in m["totals"]:
+            key = t["key"] if t.get("recipe") else None  # 이 줄을 클릭하면 펼칠 물건 (레시피가 있을 때만)
+            tk_ = t["key"]  # 이 행의 위젯 이름표에 쓸 물건
             if "have_text" in t:  # 보유 / 필요  이름  (보유 >= 필요 면 초록)
                 fg = GREEN if t["enough"] else FG
                 wide = max(4, len(t["have_text"]))  # "~123?" 처럼 길어도 잘리지 않게
                 # 이름이 아주 길면 줄을 바꿔서 창이 WIDTH 보다 넓어지지 않게 한다
                 wrap = max(60, (140 if t["orders"] > 1 else 168) - 10 * (wide - 4))
-                tk.Label(grid, text=t["have_text"], bg=BG, fg=fg, font=self.f_qty, anchor="e", width=wide).grid(
-                    row=r, column=0, sticky="e")
-                tk.Label(grid, text="/ %d" % t["qty"], bg=BG, fg=ACCENT, font=self.f_qty, anchor="w").grid(
-                    row=r, column=1, sticky="w", padx=(3, 0))
+                add("label", grid, "grid", {"row": r, "column": 0, "sticky": "e"}, key, (tk_, "have"),
+                    text=t["have_text"], bg=BG, fg=fg, font=self.f_qty, anchor="e", width=wide)
+                add("label", grid, "grid", {"row": r, "column": 1, "sticky": "w", "padx": (3, 0)}, key, (tk_, "need"),
+                    text="/ %d" % t["qty"], bg=BG, fg=ACCENT, font=self.f_qty, anchor="w")
             else:
                 fg, wrap = FG, 0
-                tk.Label(grid, text=str(t["qty"]), bg=BG, fg=ACCENT, font=self.f_qty, anchor="e", width=3).grid(
-                    row=r, column=0, columnspan=2, sticky="e")
-            tk.Label(grid, text=t["name"], bg=BG, fg=fg, font=self.f_item, anchor="w", justify="left",
-                     wraplength=wrap).grid(row=r, column=2, sticky="w", padx=(8, 0))
+                add("label", grid, "grid", {"row": r, "column": 0, "columnspan": 2, "sticky": "e"}, key, (tk_, "qty"),
+                    text=str(t["qty"]), bg=BG, fg=ACCENT, font=self.f_qty, anchor="e", width=3)
+            add("label", grid, "grid", {"row": r, "column": 2, "sticky": "w", "padx": (8, 0)}, key, (tk_, "name"),
+                text=row_name(t), bg=BG, fg=fg, font=self.f_item, anchor="w", justify="left", wraplength=wrap)
             if t["orders"] > 1:
-                tk.Label(grid, text="%d건" % t["orders"], bg=BG, fg=DIM, font=self.f_small, anchor="e").grid(
-                    row=r, column=3, sticky="e")
+                add("label", grid, "grid", {"row": r, "column": 3, "sticky": "e"}, key, (tk_, "orders"),
+                    text="%d건" % t["orders"], bg=BG, fg=DIM, font=self.f_small, anchor="e")
             r += 1
-            if self.detail and t.get("where"):
-                tk.Label(grid, text=t["where"], bg=BG, fg=DIM, font=self.f_small, anchor="w", justify="left",
-                         wraplength=WIDTH - 40).grid(row=r, column=0, columnspan=4, sticky="w", padx=(14, 0))
+            if self.detail and "where" in t:
+                # 내용이 없을 때도 자리는 만들어 둔다("grid?": 글자가 없으면 숨김): 생겼다 없어졌다 해도 다시 그리지 않게
+                add("label", grid, "grid?", {"row": r, "column": 0, "columnspan": 4, "sticky": "w", "padx": (14, 0)},
+                    key, (tk_, "where"), text=t["where"], bg=BG, fg=DIM, font=self.f_small, anchor="w",
+                    justify="left", wraplength=WIDTH - 40)
+                r += 1
+            if "ing" in t:  # 펼친 작물 줄: 들여쓴 작은 글씨로  보유 / 필요  이름 (이 줄들을 클릭해도 접힌다)
+                self._layout_ing(add, grid, r, t["ing"], key, (tk_, "ing"))
                 r += 1
         for line in m["legend"] + ([m["have_note"]] if self.detail and m["have_note"] else []):
-            tk.Label(body, text=line, bg=BG, fg=DIM, font=self.f_small, anchor="w", justify="left",
-                     wraplength=WIDTH - 24).pack(fill="x")
+            add("label", -1, "pack", {"fill": "x"}, text=line, bg=BG, fg=DIM, font=self.f_small, anchor="w",
+                justify="left", wraplength=WIDTH - 24)
         if self.detail and m["orders"]:
-            tk.Frame(body, bg="#3a3f4b", height=1).pack(fill="x", pady=(8, 4))
+            add("frame", -1, "pack", {"fill": "x", "pady": (8, 4)}, bg="#3a3f4b", height=1)
             for c in m["orders"]:
-                row = tk.Frame(body, bg=BG)
-                row.pack(fill="x", pady=(3, 0))
+                row = add("frame", -1, "pack", {"fill": "x", "pady": (3, 0)}, bg=BG)
                 # 오른쪽(기한/품질)을 먼저 배치: 자리가 모자라면 납품처 글자가 잘린다
-                tk.Label(row, text="품질 %d+" % c["quality"] if c["quality"] else "품질 무관", bg=BG, fg=DIM,
-                         font=self.f_small).pack(side="right")
-                tk.Label(row, text=c["hours"], bg=BG, fg=RED if c["urgent"] else DIM,
-                         font=self.f_small).pack(side="right", padx=(0, 8))
-                tk.Label(row, text=c["npc"], bg=BG, fg=FG, font=self.f_card, anchor="w").pack(side="left")
+                add("label", row, "pack", {"side": "right"},
+                    text="품질 %d+" % c["quality"] if c["quality"] else "품질 무관", bg=BG, fg=DIM, font=self.f_small)
+                add("label", row, "pack", {"side": "right", "padx": (0, 8)}, text=c["hours"], bg=BG,
+                    fg=RED if c["urgent"] else DIM, font=self.f_small)
+                add("label", row, "pack", {"side": "left"}, text=c["npc"], bg=BG, fg=FG, font=self.f_card, anchor="w")
                 if c["place"]:
-                    tk.Label(row, text="→ " + c["place"], bg=BG, fg=DIM, font=self.f_small,
-                             anchor="w").pack(side="left", padx=(4, 0))
-                tk.Label(body, text="   ".join("%s ×%d" % (name, qty) for qty, name in c["items"]), bg=BG,
-                         fg="#c9ced8", font=self.f_small, anchor="w", justify="left",
-                         wraplength=WIDTH - 32).pack(fill="x", padx=(8, 0))
+                    add("label", row, "pack", {"side": "left", "padx": (4, 0)}, text="→ " + c["place"], bg=BG, fg=DIM,
+                        font=self.f_small, anchor="w")
+                add("label", -1, "pack", {"fill": "x", "padx": (8, 0)},
+                    text="   ".join("%s ×%d" % (name, qty) for qty, name in c["items"]), bg=BG, fg="#c9ced8",
+                    font=self.f_small, anchor="w", justify="left", wraplength=WIDTH - 32)
+        return out
+
+    def _layout_ing(self, add, grid, r, lines, key=None, uid=None):
+        """펼친 작물 줄들: 합계 표의 한 칸(4열 전체)에 들여쓴 작은 표. 열 = 보유 | / 필요 | 이름.
+        꼬리말이 있는 줄의 이름 칸은 작은 틀: 이름 | 흐린 꼬리말 | 상태  ("사과 팩 (사과잼용) 부족")."""
+        ings = [ln for ln in lines if ln["kind"] == "ing"]
+        measure = self.fm_small.measure
+        have_w = max([measure(ln["have"]) for ln in ings] or [0])
+        req_w = max([measure(("/ " if ln["have"] else "") + ln["req"]) for ln in ings] or [0])
+        # 이름이 길면 줄을 바꾼다: 들여쓰기(22) + 보유 + 필요 + 칸 사이 여백을 빼고 남는 폭 (창은 WIDTH 그대로)
+        wrap = max(70, WIDTH - 20 - 22 - have_w - req_w - 34)
+        # 꼬리말 "(사과잼용)" 은 이름 바로 뒤에 항상 흐린 색으로, 상태("부족")는 그 뒤에. 한 줄에 나란히 들어가지 않을 만큼
+        # 길면 모두 이름에 붙여서 줄을 바꾼다
+        beside = all(measure(ln["name"]) + 4 + measure(ln["note"]) + 8 + measure(ln.get("tail", "")) <= wrap
+                     for ln in ings if ln.get("note"))
+        blk = add("frame", grid, "grid", {"row": r, "column": 0, "columnspan": 4, "sticky": "w", "padx": (22, 0),
+                                          "pady": (0, 3)}, key, uid, bg=BG)
+        for i, ln in enumerate(lines):
+            if ln["kind"] == "cap":
+                add("label", blk, "grid", {"row": i, "column": 0, "columnspan": 4, "sticky": "w"}, key,
+                    text=ln["text"], bg=BG, fg=DIM, font=self.f_small, anchor="w", justify="left",
+                    wraplength=WIDTH - 50)
+                continue
+            fg = SHORT if ln["status"] == "short" else ACCENT if ln["status"] == "shared" else DIM
+            add("label", blk, "grid", {"row": i, "column": 0, "sticky": "e"}, key, text=ln["have"], bg=BG, fg=fg,
+                font=self.f_small, anchor="e")
+            add("label", blk, "grid", {"row": i, "column": 1, "sticky": "w"}, key,
+                text=("/ " if ln["have"] else "") + ln["req"], bg=BG, fg=fg, font=self.f_small, anchor="w")
+            note, tail = ln.get("note", ""), ln.get("tail", "")
+            if note and beside:
+                cell = add("frame", blk, "grid", {"row": i, "column": 2, "sticky": "w", "padx": (6, 0)}, key, bg=BG)
+                add("label", cell, "pack", {"side": "left"}, key, text=ln["name"], bg=BG, fg=fg,
+                    font=self.f_small, anchor="w")
+                add("label", cell, "pack", {"side": "left", "padx": (4, 0)}, key, text=note, bg=BG, fg=DIM,
+                    font=self.f_small, anchor="w")
+                # 상태 자리는 비어 있어도 만들어 둔다: 부족해졌다 풀렸다 해도 위젯을 새로 만들지 않게
+                add("label", cell, "pack", {"side": "left", "padx": (4, 0)}, key, text=tail, bg=BG, fg=fg,
+                    font=self.f_small, anchor="w")
+                continue
+            add("label", blk, "grid", {"row": i, "column": 2, "sticky": "w", "padx": (6, 0)}, key,
+                text=" ".join(x for x in (ln["name"], note, tail) if x),
+                bg=BG, fg=fg, font=self.f_small, anchor="w", justify="left", wraplength=wrap)
+
+    def _build(self, layout):
+        """본문을 그린다. 배치가 직전과 같으면 위젯을 그대로 두고 바뀐 글자/색만 고친다(깜빡임 없음).
+        배치가 달라졌으면(줄을 펼침/접음, 줄이 늘거나 줆) 이름표가 같은 위젯은 그대로 두고 달라진 것만 만들거나 없앤다.
+        처음이거나 그것이 실패했을 때만 전부 새로 만든다."""
+        sig = tuple((spec[0], spec[1], spec[2], tuple(sorted(spec[3].items()))) for spec in layout)
+        if sig == self._sig and len(self._widgets) == len(layout):
+            try:
+                for w, old, new in zip(self._widgets, self._specs, layout):
+                    changed = {k: v for k, v in new[4].items() if k not in old[4] or old[4][k] != v}
+                    if changed:
+                        w.config(**changed)
+                        if new[2] == "grid?" and "text" in changed:
+                            self._put(w, new)
+                    w._row_key = new[5]
+                self._specs = layout
+                self.stats["updated"] += 1
+                return
+            except tk.TclError:  # 위젯이 사라졌다: 아래에서 새로 만든다
+                self._sig = None
+        if self._sig is not None and self._widgets and len(self._widgets) == len(self._specs):
+            try:
+                self._build_changed(layout, sig)
+                return
+            except tk.TclError:  # 아래에서 전부 새로 만든다
+                pass
+        for w in self.body.winfo_children():
+            w.destroy()
+        self._sig, self._specs, self._widgets = None, [], []
+        widgets = []
+        for spec in layout:
+            widgets.append(self._make(self.body if spec[1] < 0 else widgets[spec[1]], spec))
+        self._sig, self._specs, self._widgets = sig, layout, widgets
+        self.stats["rebuilt"] += 1
         self._bind_tree(self.root)
-        self._fit()
+
+    def _make(self, master, spec):
+        kind, _parent, _how, _where, cfg, key, _uid = spec
+        w = tk.Label(master, **cfg) if kind == "label" else tk.Frame(master, **cfg)
+        if kind == "grid":
+            w.columnconfigure(2, weight=1)
+        self._put(w, spec)
+        w._row_key = key
+        return w
+
+    def _build_changed(self, layout, sig):
+        """배치가 달라졌을 때: 이름표 / 종류 / 부모가 같은 위젯은 다시 쓰고(글자, 색, 자리만 고침), 없던 것만 만들고,
+        남은 것은 없앤다. 줄 하나를 펼치거나 접을 때 그 줄의 재료 줄들만 만들고 없애면 된다."""
+        old = {spec[6]: (w, spec) for w, spec in zip(self._widgets, self._specs)}
+        self._sig = None  # 도중에 실패하면 다음에는 전부 새로 만든다
+        widgets, made, repack = [], [], set()
+        parents = {spec[1] for spec in layout}
+        for i, spec in enumerate(layout):
+            kind, parent, how, where, cfg, key, uid = spec
+            master = self.body if parent < 0 else widgets[parent]
+            o = old.get(uid)
+            # (자식이 모두 없어진 틀은 다시 쓰지 않는다: 비워진 틀은 예전 크기를 그대로 요구한다)
+            if o is not None and o[1][0] == kind and o[1][2] == how and o[0].master is master \
+                    and o[1][4].keys() == cfg.keys() and o[1][3].keys() == where.keys() \
+                    and (kind == "label" or i in parents or not o[0].winfo_children()):
+                w, was = old.pop(uid)
+                changed = {k: v for k, v in cfg.items() if was[4][k] != v}
+                if changed:
+                    w.config(**changed)
+                if how == "pack":
+                    if was[3] != where:
+                        repack.add(master)
+                elif was[3] != where or (how == "grid?" and "text" in changed):
+                    self._put(w, spec)
+                w._row_key = key
+            else:
+                w = self._make(master, spec)
+                made.append(w)
+            widgets.append(w)
+        for w, _spec in old.values():
+            try:
+                w.destroy()
+            except tk.TclError:  # 부모와 함께 이미 사라졌다
+                pass
+        order = {}  # pack 으로 놓는 것은 순서가 곧 자리: 중간에 새로 생긴 것이 있으면 그 부모 아래를 순서대로 다시 놓는다
+        for w, spec in zip(widgets, layout):
+            if spec[2] == "pack":
+                order.setdefault(w.master, []).append((w, spec[3]))
+        for master, items in order.items():
+            if master in repack or master.pack_slaves() != [w for w, _where in items]:
+                for w, _where in items:
+                    w.pack_forget()
+                for w, where in items:
+                    w.pack(**where)
+        for w in made:
+            self._bind_drag(w)
+            w.bind("<Button-3>", self._menu)
+        self._sig, self._specs, self._widgets = sig, layout, widgets
+        self.stats["changed"] += 1
+
+    @staticmethod
+    def _put(w, spec):
+        """위젯을 제자리에 놓는다. 배치 방법 "grid?" 는 글자가 있을 때만 보이는 줄(없으면 자리를 차지하지 않는다)."""
+        how, where = spec[2], spec[3]
+        if how != "grid?":
+            getattr(w, how)(**where)
+        elif spec[4].get("text"):
+            w.grid(**where)
+        else:
+            w.grid_remove()
 
     def _bind_tree(self, w):
         self._bind_drag(w)
@@ -839,6 +1265,7 @@ def selftest():
         print("selftest: 별도 데스크톱을 만들 수 없어 자가 시험을 하지 않습니다 (오류 %d)" % ctypes.get_last_error())
         sys.exit(1)
     ov = Overlay(selftest=True)
+    ov.expanded = []  # 저장된 펼침 상태와 상관없이 항상 같은 출력이 나오게
     seen = []  # 시험 도중 창이 한 번이라도 보였는지
 
     def check():
@@ -860,7 +1287,7 @@ def selftest():
     t = time.time()
     data = fetch()
     first = time.time() - t
-    stock_times = []
+    stock_times, recipe_times = [], []
 
     def read_stock_twice():  # 실제 오버레이와 똑같이 백그라운드 스레드에서만 읽는다 (첫 읽기 ~1초, 그다음은 갱신)
         for _ in range(2):
@@ -868,12 +1295,18 @@ def selftest():
             t0 = time.time()
             fetch_stock()
             stock_times.append(time.time() - t0)
+        for _ in range(2 if recipe_reader is not None else 0):  # 레시피도 같은 스레드에서 (첫 읽기 ~1초)
+            t0 = time.time()
+            fetch_recipes()
+            recipe_times.append(time.time() - t0)
 
     if data["source"] == "live" and stock_reader is not None:
         th = threading.Thread(target=read_stock_twice, daemon=True)
         th.start()
         th.join(60)
     data["stock"] = stock_view()
+    data["recipes"] = recipe_view(data["orders"], data["stock"])
+    ov.data = data
     ov.model = build_model(data)
     for detail in (False, True):
         ov.detail = detail
@@ -907,6 +1340,8 @@ def selftest():
     fb = build_model(dict(data, stock={"error": "selftest"}))  # 보유 읽기 실패 -> 예전과 같은 "필요 수량만"
     print("보유 읽기 실패 시: 힌트='%s', 보유 표시 행 %d개, 합계 행 %d개 (필요 수량만)" % (
         fb["stock_hint"], sum(1 for t in fb["totals"] if "have_text" in t), len(fb["totals"])))
+    if recipe_reader is not None:
+        _selftest_recipes(ov, data, check, labels, recipe_times)
     # 높이 제한: 주문이 아주 많을 때(가짜 40건, 상세) 작업 영역을 넘지 않고 휠로 스크롤되는지
     print("=== 높이 제한 시험 (가짜 주문 40건, 상세) ===")
     ov.model = build_model({"source": "live", "orders": _fake_orders(40), "note": ""})
@@ -937,6 +1372,151 @@ def selftest():
         any(pid == os.getpid() for _h, pid in fg_seen), len(fg_seen)))
     print("first read: %.3fs, refresh: %.4fs" % (first, _time_fetch()))
     ov.quit()
+
+
+def _selftest_recipes(ov, data, check, labels, recipe_times):
+    """자가 시험의 재료 보기 부분 (recipe_reader.py 가 있을 때만): 펼친 화면, 클릭 / 끌기 구분, 제자리 갱신,
+    재료 정보가 없거나 이상할 때. 창은 여전히 화면에 나타나지 않는다."""
+    print("=== 재료 보기 ===")
+    rec = _recipes["res"]
+    rows = [t for t in ov.model["totals"] if t.get("recipe")]
+    print("레시피 %s개 읽음 (첫 읽기 %s, 그다음 %s), 주문 물건 %d종 중 펼칠 수 있는 가공품 %d종, 목장 레벨 %s, "
+          "작물 수량 %s" % (len(rec) if rec else "0", "%.3fs" % recipe_times[0] if recipe_times else "-",
+                        "%.4fs" % recipe_times[-1] if recipe_times else "-", len(ov.model["totals"]), len(rows),
+                        (_recipes["farm"] or {}).get("ranch_level"),
+                        "읽음" if _stock["cores"] is not None else "읽지 못함(필요량만 표시)"))
+    if not rows:
+        print("펼칠 수 있는 줄이 없습니다 (레시피를 읽지 못했거나, 주문에 가공품이 없음)")
+        return
+    want = next((a.split("=", 1)[1] for a in sys.argv if a.startswith("--expand=")), "2")
+    keys = [t["key"] for t in rows][:len(rows) if want == "all" else max(1, _int(want, 2))]
+    for detail in (False, True):
+        ov.detail, ov.expanded = detail, list(keys)
+        t0 = time.time()
+        ov.model = build_model(data, ov.expanded)
+        ov.render()
+        cost = time.time() - t0
+        check()
+        f = ov.fit_info
+        print("=== %s 모드, %d줄 펼침: 내용 높이 %d, 표시 %d, 창 높이 %d, 창 폭 %d (내용 폭 %d), 라벨 %d개, "
+              "모델+그리기 %.3fs ===" % ("상세" if detail else "간단", len(keys), f["content"], f["shown"],
+                                     f["window"], ov.root.winfo_reqwidth(), ov.body.winfo_reqwidth(),
+                                     len(labels()), cost))
+        print(model_text(ov.model, detail))
+    blocks = data["recipes"]["items"]
+    # 시험에 쓸 줄: 작물 줄(보유 숫자 포함)이 있는 가공품을 먼저 고른다
+    key = next((k for k in keys if any(x.get("have_text") for x in blocks[k]["lines"])),
+               next((k for k in keys if blocks[k]["lines"]), keys[0]))
+    shown = [x for t in ov.model["totals"] for x in t.get("ing", ()) if x["kind"] == "ing"]
+    print("펼친 %d줄의 작물 줄 %d개 (중간 재료용 꼬리말 %d개), '%s' 만 있는 가공품 %d종" % (
+        len(keys), len(shown), sum(1 for x in shown if x["note"]), "지금 필요한 작물 없음",
+        sum(1 for k in keys if not blocks[k]["lines"])))
+
+    def show(expanded, d=data):
+        ov.expanded = list(expanded)
+        ov.model = build_model(d, ov.expanded)
+        ov.render()
+
+    def name_label():  # 그 물건 줄의 이름 라벨 (▸ / ▾ 가 붙은 것)
+        return next(w for w in ov._widgets if getattr(w, "_row_key", None) == key
+                    and str(w.cget("text"))[-1:] in ("▸", "▾"))
+
+    def mouse(seq):  # [(이벤트, x, y)] 를 그 줄의 이름 라벨에 차례로 보낸다 (창이 보이지 않아도 처리된다)
+        for ev, x, y in seq:
+            w = name_label()
+            w.event_generate(ev, rootx=x, rooty=y, when="now")
+
+    print("=== 클릭 / 끌기 구분 ===")
+    ov.detail = False
+    show([])
+    pos = (ov.x, ov.y)
+    mouse([("<ButtonPress-1>", 500, 300), ("<ButtonRelease-1>", 500, 300)])
+    a = (key in ov.expanded, (ov.x, ov.y) == pos, name_label().cget("text")[-1:])
+    mouse([("<ButtonPress-1>", 500, 300), ("<B1-Motion>", 502, 303), ("<ButtonRelease-1>", 502, 303)])
+    b = (key in ov.expanded, (ov.x, ov.y) == pos, name_label().cget("text")[-1:])
+    mouse([("<ButtonPress-1>", 500, 300), ("<B1-Motion>", 503, 300), ("<B1-Motion>", 530, 320),
+           ("<ButtonRelease-1>", 530, 320)])
+    c = (key in ov.expanded, (ov.x - pos[0], ov.y - pos[1]))
+    mouse([("<ButtonPress-1>", 500, 300), ("<B1-Motion>", 504, 300), ("<B1-Motion>", 500, 300),
+           ("<ButtonRelease-1>", 500, 300)])
+    d = key in ov.expanded
+    print("제자리 클릭: 펼침=%s 창 그대로=%s 표시='%s' | 3px 움직인 클릭: 다시 접힘=%s 창 그대로=%s 표시='%s'" % (
+        a[0], a[1], a[2], not b[0], b[1], b[2]))
+    print("30px 끌기: 펼침 상태 그대로=%s, 창 이동=%s | 4px 나갔다 돌아와 떼기: 클릭으로 치지 않음=%s" % (
+        not c[0], c[1], not d))
+    other = next((w for w in ov._widgets if isinstance(w, tk.Label) and getattr(w, "_row_key", None) is None), None)
+    if other is not None:  # 레시피가 없는 줄(또는 다른 글자)을 클릭: 아무것도 펼쳐지지 않는다
+        before = list(ov.expanded)
+        other.event_generate("<ButtonPress-1>", rootx=500, rooty=300, when="now")
+        other.event_generate("<ButtonRelease-1>", rootx=500, rooty=300, when="now")
+        print("레시피 없는 곳 클릭: 변화 없음=%s" % (ov.expanded == before))
+    ov.x, ov.y = pos
+    ov.vy = ov.y
+    ex = _u32.GetWindowLongPtrW(ov._hwnd(), GWL_EXSTYLE)
+    print("클릭 뒤에도 WS_EX_NOACTIVATE=%s, 포커스 받은 위젯=%s" % (bool(ex & WS_EX_NOACTIVATE), ov.root.focus_get()))
+    check()
+
+    print("=== 펼친 채 제자리 갱신 ===")
+    show([key])
+    ids, st0 = [str(w) for w in ov._widgets], dict(ov.stats)
+    d2 = copy.deepcopy(data)  # 같은 줄 수에 숫자 / 색만 달라진 읽기 결과
+    ln = next((x for x in d2["recipes"]["items"][key]["lines"] if x.get("have_text")), None)
+    if ln is None:  # 지금은 작물 줄이 하나도 없다(전부 "지금 필요한 작물 없음"): 가짜 줄 하나로 시험
+        ln = {"name": "시험 팩", "required_text": "1", "note": ""}
+        for b in (data["recipes"]["items"][key], d2["recipes"]["items"][key]):
+            b["lines"] = [dict(ln, have_text="1")]
+        ln = d2["recipes"]["items"][key]["lines"][0]
+        show([key])
+        ids, st0 = [str(w) for w in ov._widgets], dict(ov.stats)
+    ln.update(have_text="~12345?", status="short", suffix="부족")
+    ov.q.put(("data", d2))
+    t0 = time.time()
+    ov._pump_once()
+    cost = time.time() - t0
+    same = ids == [str(w) for w in ov._widgets] and all(w.winfo_exists() for w in ov._widgets)
+    shown = any(w.cget("text") == "~12345?" and w.cget("fg") == SHORT for w in ov._widgets if isinstance(w, tk.Label))
+    print("숫자만 바뀐 갱신: 위젯 %d개 그대로=%s, 새로 만든 횟수 +%d, 제자리 갱신 +%d, 바뀐 글자/색 반영=%s, "
+          "화면 스레드 처리 %.4fs" % (len(ids), same, ov.stats["rebuilt"] - st0["rebuilt"],
+                               ov.stats["updated"] - st0["updated"], shown, cost))
+    st0 = dict(ov.stats)
+    ov.q.put(("data", copy.deepcopy(d2)))
+    ov._pump_once()
+    print("같은 내용 다시 받음: 다시 그리지 않음=%s" % (ov.stats == st0))
+    keep = [w for w in ov._widgets if isinstance(w, tk.Label) and w.master is not name_label().master.master
+            and w.master.master is not name_label().master]  # 합계 표의 줄들(펼친 재료 줄은 빼고)
+    t0 = time.time()
+    ov.toggle_row(key)
+    cost = time.time() - t0
+    print("접기: 전부 새로 만든 횟수 +%d, 달라진 것만 고친 횟수 +%d, 다른 줄의 위젯 %d개 그대로=%s, 화면 스레드 처리 %.4fs" % (
+        ov.stats["rebuilt"] - st0["rebuilt"], ov.stats["changed"] - st0["changed"], len(keep),
+        all(w.winfo_exists() and w in ov._widgets for w in keep), cost))
+
+    print("=== 재료 정보가 없거나 이상할 때 ===")
+    plain = build_model(dict(data, recipes=None), keys)
+    bad = {"없음": None, "글자열": "x", "items 없음": {}, "items 가 목록": {"items": []},
+           "줄이 이상함": {"items": {key: {"caption": "c", "lines": [{"name": 1, "required_text": "1"}]}}},
+           "caption 이 숫자": {"items": {key: {"caption": 1, "lines": []}}},
+           "꼬리말이 숫자": {"items": {key: {"caption": "c", "lines": [{"name": "a", "required_text": "1", "note": 1}]}}},
+           "빈 안내가 숫자": {"items": {key: {"caption": "c", "lines": [], "empty": 1}}},
+           "물건이 글자열": {"items": {key: "x"}}}
+    res = ["%s=%s" % (name, build_model(dict(data, recipes=v), keys) == plain) for name, v in bad.items()]
+    print("▸ 없이 예전 화면과 같은 모델: " + ", ".join(res))
+    print("그때의 합계 행: %d개, 보유 표시 %d개, ▸ %d개" % (
+        len(plain["totals"]), sum(1 for t in plain["totals"] if "have_text" in t),
+        sum(1 for t in plain["totals"] if t.get("recipe"))))
+    try:  # 레시피는 읽었지만 재료 수량을 못 읽었을 때: 필요량만
+        only = recipe_reader.plan(data["orders"], data["stock"], None, _recipes["res"], _recipes["farm"])
+        m = build_model(dict(data, recipes=only), [key])
+        t = next(t for t in m["totals"] if t["key"] == key)
+        print("작물 수량을 못 읽었을 때 (필요량만):")
+        print("\n".join(ing_text(t["ing"])))
+        print("보유 칸이 비어 있음=%s, 색 표시 없음=%s" % (
+            all(not x["have"] for x in t["ing"] if x["kind"] == "ing"),
+            all(x["status"] is None for x in t["ing"] if x["kind"] == "ing")))
+    except Exception as e:
+        print("작물 수량 없이 계산 실패: %r" % (e,))
+    ov.detail = True  # 이 뒤의 시험은 들어올 때와 같은 상태(상세, 아무것도 펼치지 않음)에서 이어진다
+    show([])
 
 
 def _time_fetch():
